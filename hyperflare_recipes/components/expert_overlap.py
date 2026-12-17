@@ -21,7 +21,11 @@ from hyperflare_recipes.components.dense_epilogues import (
     run_fused_swiglu_down,
     supports_swiglu_quant_mtail_127,
 )
-from hyperflare_recipes.components.linear import QuantizedProjection
+from hyperflare_recipes.components.linear import (
+    QuantizedProjection,
+    ensure_persistent_flags,
+    pack_persistent_flags,
+)
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
@@ -68,11 +72,14 @@ def _run_shared_expert(
     external_encoded=(),
     streamk_offset: int = 0,
     streamk_nbytes: int = 0,
+    flags=(),
+    flag_indices=None,
 ):
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
     def project(value, index, output):
         bases = encoded[encoding_offsets[index] : encoding_offsets[index + 1]]
+        step_flags = None if not flag_indices or flag_indices[index] < 0 else flags[flag_indices[index]]
         if index == 0 and external_encoded and not quantizers[0]:
             from b12x import gemm
             from b12x.preparation.types import plan_from_handle
@@ -127,7 +134,8 @@ def _run_shared_expert(
             ):
                 _dense_out_workspace(value, weights[index], output, workspace, plans[index])
             else:
-                bf16_out(value, weights[index], output, plans[index])
+                bf16_extra = {} if step_flags is None else {"flags": step_flags, "workspace": workspace}
+                bf16_out(value, weights[index], output, plans[index], **bf16_extra)
         elif scale_kinds[index] == 3 and bases:
             from hyperflare_recipes.components.block_fp8 import _project_out, _quantize_out
 
@@ -148,6 +156,7 @@ def _run_shared_expert(
 
             output.copy_(_project(value, weights[index], scales[index], plan_from_handle(plans[index])))
         else:
+            packed_extra = {} if step_flags is None else {"flags": step_flags}
             packed_out_workspace(
                 value,
                 weights[index],
@@ -160,6 +169,7 @@ def _run_shared_expert(
                 None,
                 plans[index],
                 "any",
+                **packed_extra,
             )
 
     gate_up, intermediate, projected = outputs[:3]
@@ -523,6 +533,76 @@ def _fake_release_shared_expert_preinit(
     pass
 
 
+@torch.library.custom_op("flare::start_shared_expert_flags", mutates_args=("outputs", "workspace", "encoded", "flags"))
+def _start_shared_expert_flags(
+    source: torch.Tensor, weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None], gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int], outputs: list[torch.Tensor], workspace: torch.Tensor,
+    flags: list[torch.Tensor], flag_indices: list[int],
+    plans: list[int], activation: str, limit: float, round_silu: bool, auxiliary_stream: int,
+    launch_order: int,
+    encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int],
+    dependencies: list[torch.Tensor],
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+) -> None:
+    del dependencies
+    main = torch.cuda.current_stream(source.device)
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
+    auxiliary.wait_stream(main)
+    if not launch_order:
+        _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
+                           workspace, plans, activation, limit, round_silu, auxiliary,
+                           encoded, encoding_offsets, quantizers,
+                           streamk_offset=streamk_offset, streamk_nbytes=streamk_nbytes,
+                           flags=flags, flag_indices=flag_indices)
+
+
+@_start_shared_expert_flags.register_fake
+def _fake_start_shared_expert_flags(
+    source, weights, scales, gains, activation_scales, scale_kinds, outputs,
+    workspace, flags, flag_indices, plans, activation, limit, round_silu, auxiliary_stream, launch_order,
+    encoded, encoding_offsets, quantizers, dependencies,
+    streamk_offset=0, streamk_nbytes=0,
+):
+    pass
+
+
+@torch.library.custom_op("flare::join_shared_expert_flags", mutates_args=("outputs", "workspace", "encoded", "flags"))
+def _join_shared_expert_flags(
+    source: torch.Tensor, routed: torch.Tensor, weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None], gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int], outputs: list[torch.Tensor], workspace: torch.Tensor,
+    flags: list[torch.Tensor], flag_indices: list[int],
+    plans: list[int], activation: str, limit: float, round_silu: bool, auxiliary_stream: int,
+    launch_order: int,
+    encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int],
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+) -> None:
+    main = torch.cuda.current_stream(source.device)
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
+    if launch_order:
+        _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
+                           workspace, plans, activation, limit, round_silu, auxiliary,
+                           encoded, encoding_offsets, quantizers,
+                           streamk_offset=streamk_offset, streamk_nbytes=streamk_nbytes,
+                           flags=flags, flag_indices=flag_indices)
+    main.wait_stream(auxiliary)
+
+
+@_join_shared_expert_flags.register_fake
+def _fake_join_shared_expert_flags(
+    source, routed, weights, scales, gains, activation_scales, scale_kinds, outputs,
+    workspace, flags, flag_indices, plans, activation, limit, round_silu, auxiliary_stream, launch_order,
+    encoded, encoding_offsets, quantizers,
+    streamk_offset=0, streamk_nbytes=0,
+):
+    pass
+
+
 @dataclass(frozen=True)
 class PendingSharedExpert:
     source: torch.Tensor
@@ -614,6 +694,8 @@ class ConcurrentSharedExpert:
         self.fused_down_layout = None
         self.streamk_offset = 0
         self.streamk_nbytes = 0
+        self.flag_tensors: list[torch.Tensor] = []
+        self.flag_indices: list[int] = []
         register_finalizer(session, partial(self.refresh, self.parallel_plans, workspace), workspace=workspace)
 
     def functional(self, *, session):
@@ -679,6 +761,9 @@ class ConcurrentSharedExpert:
                     sizes.append(projection.plan.memory_requirements().scratch_nbytes)
             self.encoding_offsets.append(len(self.encoded_layouts))
         self.workspace_nbytes = max(sizes, default=0)
+        self.flag_tensors, self.flag_indices = pack_persistent_flags(
+            [ensure_persistent_flags(projection) for projection in self.projections]
+        )
         self.bound_encoded = []
         self.workspace = self.arena = self.mlp = self.parallel_plans = None
 
@@ -703,6 +788,9 @@ class ConcurrentSharedExpert:
                 sk_nbytes = proj_sk
                 shared_bytes = max(shared_bytes, proj_bases + proj_sk)
         _, self.workspace = arena.views(((main_bytes,), torch.uint8), ((shared_bytes,), torch.uint8))
+        self.flag_tensors, self.flag_indices = pack_persistent_flags(
+            [ensure_persistent_flags(projection) for projection in self.projections]
+        )
         if self.outputs is not None:
             self.streamk_offset = bases_nbytes if sk_nbytes > 0 else 0
             self.streamk_nbytes = sk_nbytes
@@ -769,6 +857,7 @@ class ConcurrentSharedExpert:
             pending = PendingSharedExpert(source, outputs, workspace, encoded, ext_enc)
             sk_offset = int(getattr(self, "streamk_offset", 0))
             sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
+            flag_tensors = getattr(self, "flag_tensors", None)
             if ext_enc:
                 _start_shared_expert_preencoded(
                     source,
@@ -780,6 +869,31 @@ class ConcurrentSharedExpert:
                     self.scale_kinds,
                     outputs,
                     workspace,
+                    self.plans,
+                    self.activation,
+                    self.limit,
+                    self.round_silu,
+                    self.stream_handle,
+                    self.launch_order,
+                    encoded,
+                    self.encoding_offsets,
+                    self.quantizers,
+                    dep_list,
+                    sk_offset,
+                    sk_nbytes,
+                )
+            elif flag_tensors:
+                _start_shared_expert_flags(
+                    source,
+                    self.weights,
+                    self.scales,
+                    self.gains,
+                    self.activation_scales,
+                    self.scale_kinds,
+                    outputs,
+                    workspace,
+                    flag_tensors,
+                    self.flag_indices,
                     self.plans,
                     self.activation,
                     self.limit,
@@ -824,28 +938,55 @@ class ConcurrentSharedExpert:
             raise ValueError("shared-expert encoded_bases is only supported in functional mode")
         sk_offset = int(getattr(self, "streamk_offset", 0))
         sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
-        _start_shared_expert(
-            source,
-            self.weights,
-            self.scales,
-            self.gains,
-            self.activation_scales,
-            self.scale_kinds,
-            self.outputs,
-            self.workspace,
-            self.plans,
-            self.activation,
-            self.limit,
-            self.round_silu,
-            self.stream_handle,
-            self.launch_order,
-            self.bound_encoded,
-            self.encoding_offsets,
-            self.quantizers,
-            dep_list,
-            sk_offset,
-            sk_nbytes,
-        )
+        flag_tensors = getattr(self, "flag_tensors", None)
+        if flag_tensors:
+            _start_shared_expert_flags(
+                source,
+                self.weights,
+                self.scales,
+                self.gains,
+                self.activation_scales,
+                self.scale_kinds,
+                self.outputs,
+                self.workspace,
+                flag_tensors,
+                self.flag_indices,
+                self.plans,
+                self.activation,
+                self.limit,
+                self.round_silu,
+                self.stream_handle,
+                self.launch_order,
+                self.bound_encoded,
+                self.encoding_offsets,
+                self.quantizers,
+                dep_list,
+                sk_offset,
+                sk_nbytes,
+            )
+        else:
+            _start_shared_expert(
+                source,
+                self.weights,
+                self.scales,
+                self.gains,
+                self.activation_scales,
+                self.scale_kinds,
+                self.outputs,
+                self.workspace,
+                self.plans,
+                self.activation,
+                self.limit,
+                self.round_silu,
+                self.stream_handle,
+                self.launch_order,
+                self.bound_encoded,
+                self.encoding_offsets,
+                self.quantizers,
+                dep_list,
+                sk_offset,
+                sk_nbytes,
+            )
         order_barrier(source, [self.outputs[2]])
         for anchor in anchors:
             order_barrier(anchor, [self.outputs[2]])
@@ -857,6 +998,7 @@ class ConcurrentSharedExpert:
             routed = routed.values
         sk_offset = int(getattr(self, "streamk_offset", 0))
         sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
+        flag_tensors = getattr(self, "flag_tensors", None)
         if self.outputs is None:
             pending = source
             if pending.external_encoded:
@@ -871,6 +1013,31 @@ class ConcurrentSharedExpert:
                     self.scale_kinds,
                     pending.outputs,
                     pending.workspace,
+                    self.plans,
+                    self.activation,
+                    self.limit,
+                    self.round_silu,
+                    self.stream_handle,
+                    self.launch_order,
+                    pending.encoded,
+                    self.encoding_offsets,
+                    self.quantizers,
+                    sk_offset,
+                    sk_nbytes,
+                )
+            elif flag_tensors:
+                _join_shared_expert_flags(
+                    pending.source,
+                    routed,
+                    self.weights,
+                    self.scales,
+                    self.gains,
+                    self.activation_scales,
+                    self.scale_kinds,
+                    pending.outputs,
+                    pending.workspace,
+                    flag_tensors,
+                    self.flag_indices,
                     self.plans,
                     self.activation,
                     self.limit,
@@ -907,28 +1074,54 @@ class ConcurrentSharedExpert:
                     sk_nbytes,
                 )
             return pending.outputs[2]
-        _join_shared_expert(
-            source,
-            routed,
-            self.weights,
-            self.scales,
-            self.gains,
-            self.activation_scales,
-            self.scale_kinds,
-            self.outputs,
-            self.workspace,
-            self.plans,
-            self.activation,
-            self.limit,
-            self.round_silu,
-            self.stream_handle,
-            self.launch_order,
-            self.bound_encoded,
-            self.encoding_offsets,
-            self.quantizers,
-            sk_offset,
-            sk_nbytes,
-        )
+        if flag_tensors:
+            _join_shared_expert_flags(
+                source,
+                routed,
+                self.weights,
+                self.scales,
+                self.gains,
+                self.activation_scales,
+                self.scale_kinds,
+                self.outputs,
+                self.workspace,
+                flag_tensors,
+                self.flag_indices,
+                self.plans,
+                self.activation,
+                self.limit,
+                self.round_silu,
+                self.stream_handle,
+                self.launch_order,
+                self.bound_encoded,
+                self.encoding_offsets,
+                self.quantizers,
+                sk_offset,
+                sk_nbytes,
+            )
+        else:
+            _join_shared_expert(
+                source,
+                routed,
+                self.weights,
+                self.scales,
+                self.gains,
+                self.activation_scales,
+                self.scale_kinds,
+                self.outputs,
+                self.workspace,
+                self.plans,
+                self.activation,
+                self.limit,
+                self.round_silu,
+                self.stream_handle,
+                self.launch_order,
+                self.bound_encoded,
+                self.encoding_offsets,
+                self.quantizers,
+                sk_offset,
+                sk_nbytes,
+            )
         return self.mlp.down_projection.output
 
     def release_preinit(self, pending: PendingSharedExpert, routed: torch.Tensor) -> torch.Tensor:

@@ -185,6 +185,7 @@ jobs:
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
             tests/components/test_sm120_shared_components_fixes.py \
+            tests/components/test_persistent_splitk_flags.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_image_sliding_attention.py \

@@ -16,7 +16,11 @@ from flashinfer.triton.norm import rms_norm
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.linear import (
-    BatchedQuantizedProjection, BatchedUnquantizedProjection, QuantizedProjection, prepare_projection,
+    BatchedQuantizedProjection,
+    BatchedUnquantizedProjection,
+    QuantizedProjection,
+    ensure_persistent_flags,
+    prepare_projection,
 )
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, _workspace_bytes
@@ -192,6 +196,49 @@ def _join_query_chain(source: torch.Tensor, dependency: torch.Tensor, query: tor
 
 @_join_query_chain.register_fake
 def _fake_join_query_chain(source, dependency, query, absorbed, gathered, workspace, encoded, extra_weights, dependencies, stream):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_glm_query_chain_flags",
+    mutates_args=("query", "absorbed", "gathered", "workspace", "encoded", "flags"),
+)
+def _start_query_chain_flags(
+    source: torch.Tensor, query: torch.Tensor, absorbed: torch.Tensor, gathered: torch.Tensor,
+    workspace: torch.Tensor, encoded: list[torch.Tensor], flags: torch.Tensor,
+    extra_weights: list[torch.Tensor], dependencies: list[torch.Tensor],
+    handle: int, stream: int,
+) -> None:
+    auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
+    auxiliary.wait_stream(torch.cuda.current_stream(source.device))
+    with torch.cuda.stream(auxiliary):
+        _CHAINS[handle].run(source, query, absorbed, gathered, workspace, encoded, extra_weights, flags=flags)
+
+
+@_start_query_chain_flags.register_fake
+def _fake_start_query_chain_flags(
+    source, query, absorbed, gathered, workspace, encoded, flags, extra_weights, dependencies, handle, stream
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_glm_query_chain_flags",
+    mutates_args=("query", "absorbed", "gathered", "workspace", "encoded", "flags"),
+)
+def _join_query_chain_flags(
+    source: torch.Tensor, dependency: torch.Tensor, query: torch.Tensor,
+    absorbed: torch.Tensor, gathered: torch.Tensor, workspace: torch.Tensor,
+    encoded: list[torch.Tensor], flags: torch.Tensor, extra_weights: list[torch.Tensor],
+    dependencies: list[torch.Tensor], stream: int,
+) -> None:
+    torch.cuda.current_stream(query.device).wait_stream(torch.cuda.ExternalStream(stream, device=query.device))
+
+
+@_join_query_chain_flags.register_fake
+def _fake_join_query_chain_flags(
+    source, dependency, query, absorbed, gathered, workspace, encoded, flags, extra_weights, dependencies, stream
+):
     pass
 
 
@@ -372,6 +419,7 @@ class QueryChain:
         for main in self.parallel_plans:
             workspace.register_parallel(main, projection.plan)
         self.stream_handle = workspace.auxiliary_stream.cuda_stream
+        self.persistent_flags: torch.Tensor | None = None
         self.handle = next(_CHAIN_HANDLES)
         _CHAINS[self.handle] = self
         register_finalizer(session, partial(self.refresh, self.parallel_plans, workspace), workspace=workspace)
@@ -380,6 +428,7 @@ class QueryChain:
         main_bytes = max((plan.memory_requirements().scratch_nbytes for plan in parallel_plans), default=0)
         side_bytes = self.projection.plan.memory_requirements().scratch_nbytes
         _, self.workspace = arena.views(((main_bytes,), torch.uint8), ((side_bytes,), torch.uint8))
+        self.persistent_flags = ensure_persistent_flags(self.projection)
 
     def functional(self, *, session, release_weight=False):
         self._release_weight = bool(release_weight)
@@ -408,6 +457,7 @@ class QueryChain:
             from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
 
             self.workspace_nbytes = DEFAULT_WORKSPACE_SIZE
+        self.persistent_flags = ensure_persistent_flags(self.projection)
         self.source = self.query = self.absorbed = self.gathered = None
         self.arena = self.workspace = self.parallel_plans = None
         if getattr(self, "_release_weight", False) and hasattr(self, "values"):
@@ -433,11 +483,12 @@ class QueryChain:
             items.append(ab)
         return items
 
-    def run(self, source, query, absorbed, gathered, workspace, encoded, extra_weights=()):
+    def run(self, source, query, absorbed, gathered, workspace, encoded, extra_weights=(), *, flags=None):
         from hyperflare_recipes.components.sm103_projection import packed_out_workspace, _dense_out_workspace
 
         step = query.shape[0]
         total_rows = source.shape[0]
+        proj_flags = getattr(self, "persistent_flags", None) if flags is None else flags
         for start in range(0, total_rows, step):
             end = start + step
             src_slice = source if total_rows == step else source[start:end]
@@ -466,8 +517,9 @@ class QueryChain:
                     idx = 2
                 else:
                     vals, sc = self.values, self.scales
+                packed_extra = {} if proj_flags is None else {"flags": proj_flags}
                 packed_out_workspace(src_slice, vals, sc, None, None, output, workspace, "none",
-                                     None, self.projection.plan.handle, "any")
+                                     None, self.projection.plan.handle, "any", **packed_extra)
             elif self.projection.dense:
                 w = extra_weights[0] if extra_weights else self.projection.weight
                 idx = 1 if extra_weights else 0
@@ -477,8 +529,13 @@ class QueryChain:
 
                 w = extra_weights[0] if extra_weights else self.projection.weight
                 idx = 1 if extra_weights else 0
+                mm_extra = {}
+                if proj_flags is not None:
+                    mm_extra["flags"] = proj_flags
+                    if workspace is not None and workspace.numel() > 0:
+                        mm_extra["workspace"] = workspace
                 bf16_gemv.mm(src_slice, w, out=output, plan=self.projection.plan,
-                             bias=self.projection.bias)
+                             bias=self.projection.bias, **mm_extra)
             absorb_w = None
             if extra_weights:
                 rem = extra_weights[idx:]
@@ -495,16 +552,26 @@ class QueryChain:
         encoded = [torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.encoded_layouts]
         extra = self._pack_extra_weights(runtime_weights)
         deps = list(dependencies)
-        _start_query_chain(source, query, absorbed, gathered, workspace, encoded, extra, deps,
-                           self.handle, self.stream_handle)
+        proj_flags = getattr(self, "persistent_flags", None)
+        if proj_flags is not None:
+            _start_query_chain_flags(source, query, absorbed, gathered, workspace, encoded, proj_flags,
+                                     extra, deps, self.handle, self.stream_handle)
+        else:
+            _start_query_chain(source, query, absorbed, gathered, workspace, encoded, extra, deps,
+                               self.handle, self.stream_handle)
         return PendingQueryChain(source, query, absorbed, gathered, workspace, encoded, extra, deps)
 
     def finish(self, pending, dependency):
         source, query, absorbed, gathered, workspace, encoded, extra, deps = (
             pending.source, pending.query, pending.absorbed, pending.gathered,
             pending.workspace, pending.encoded, pending.extra_weights, pending.dependencies)
-        _join_query_chain(source, dependency, query, absorbed, gathered, workspace, encoded, extra, deps,
-                          self.stream_handle)
+        proj_flags = getattr(self, "persistent_flags", None)
+        if proj_flags is not None:
+            _join_query_chain_flags(source, dependency, query, absorbed, gathered, workspace, encoded, proj_flags,
+                                    extra, deps, self.stream_handle)
+        else:
+            _join_query_chain(source, dependency, query, absorbed, gathered, workspace, encoded, extra, deps,
+                              self.stream_handle)
         if self.gather_on_main:
             self.gather(absorbed.view(absorbed.shape[0], -1), output=gathered.view(gathered.shape[0], -1))
         return gathered if self.gather is not None else absorbed
