@@ -394,7 +394,7 @@ def _validate_ffn_weights(
     if not (1 <= tokens <= row_limit):
         return False, 0
     cap = torch.cuda.get_device_capability(source.device)
-    if cap != (12, 0):
+    if cap not in ((12, 0), (12, 1)):
         return _reject(source.device, tokens, f"cap={cap}", tag=tag), 0
     if hidden != PERSISTENT_FFN_HIDDEN:
         return _reject(source.device, tokens, f"hidden={hidden}", tag=tag), 0
@@ -498,7 +498,7 @@ def _validate_ffn_weights(
         else _resolve_ffn_cps(tokens, _resolve_ffn_regime(tokens), experts, csf_dec is not None)
     )
     sm_count = torch.cuda.get_device_properties(source.device).multi_processor_count
-    min_grid = 160 if experts == 384 else 120
+    min_grid = 24 if cap == (12, 1) else (160 if experts == 384 else 120)
     grid_ctas = sm_count * cps
     if grid_ctas < min_grid:
         return (

@@ -142,11 +142,14 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
     if policy is not None and policy.decode.use_cute_megakernel:
-        ns["cute_megakernel"] = (
+        key: tuple[object, ...] = (
             int(policy.decode.cute_megakernel_max_rows),
             bool(policy.decode.cute_megakernel_draft),
             bool(policy.decode.cute_megakernel_full_layer),
         )
+        if not getattr(policy.decode, "cute_megakernel_target", True):
+            key = (*key, False)
+        ns["cute_megakernel"] = key
     return ns
 
 
