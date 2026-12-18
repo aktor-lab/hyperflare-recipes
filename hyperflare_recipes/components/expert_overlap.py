@@ -806,10 +806,10 @@ class ConcurrentSharedExpert:
                 sk_nbytes = proj_sk
                 shared_bytes = max(shared_bytes, proj_bases + proj_sk)
         _, self.workspace = arena.views(((main_bytes,), torch.uint8), ((shared_bytes,), torch.uint8))
-        self.flag_tensors, self.flag_indices = pack_persistent_flags(
-            [ensure_persistent_flags(projection) for projection in self.projections]
-        )
         if self.outputs is not None:
+            self.flag_tensors, self.flag_indices = pack_persistent_flags(
+                [ensure_persistent_flags(projection) for projection in self.projections]
+            )
             self.streamk_offset = bases_nbytes if sk_nbytes > 0 else 0
             self.streamk_nbytes = sk_nbytes
             if sk_nbytes > 0 and self.workspace.nbytes < bases_nbytes + sk_nbytes:

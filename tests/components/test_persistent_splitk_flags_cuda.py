@@ -25,6 +25,7 @@ from hyperflare_recipes.components.linear import (
 )
 from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.projection_overlap import (
+    _TC_GEMV_ROPE_RUNNERS,
     ConcurrentProjectionChain,
     register_tc_gemv_rope,
     run_mxfp8_projection_rope,
@@ -407,6 +408,7 @@ def test_overlapped_and_fused_rope_paths_zero_memset_and_25_replays(monkeypatch)
     w_down = _make_mxfp8_weight(in_dim, out_dim, device=device, gen=gen)
     w_gate = (torch.randn((256, in_dim), dtype=torch.bfloat16, device=device) * 0.05).contiguous()
     w_rope = _make_mxfp8_weight(2048, in_dim, device=device, gen=gen)
+    w_rope_b = _make_mxfp8_weight(2048, in_dim, device=device, gen=gen)
 
     source = (torch.randn((rows, in_dim), dtype=torch.bfloat16, device=device) * 0.125).contiguous()
     angles = torch.randn((rows, 64), dtype=torch.float32, device=device)
@@ -415,6 +417,7 @@ def test_overlapped_and_fused_rope_paths_zero_memset_and_25_replays(monkeypatch)
     exp_out = torch.empty((rows, in_dim), dtype=torch.bfloat16, device=device)
     chain_out = torch.empty((rows, 256), dtype=torch.bfloat16, device=device)
     rope_out = torch.empty((rows, 2048), dtype=torch.bfloat16, device=device)
+    rope_b_out = torch.empty((rows, 2048), dtype=torch.bfloat16, device=device)
 
     orig_bs_plan = blockscaled.plan
     monkeypatch.setattr(
@@ -477,20 +480,32 @@ def test_overlapped_and_fused_rope_paths_zero_memset_and_25_replays(monkeypatch)
             workspace=arena, activation_mode="a16", plan_override=forced_mx,
         )
         rope_proj.functional(session=session)
+        rope_proj_b = QuantizedProjection(
+            source, w_rope_b, torch.empty_like(rope_b_out), session=session, name="rope_proj_b",
+            workspace=arena, activation_mode="a16", plan_override=forced_mx,
+        )
+        rope_proj_b.functional(session=session)
 
         session.tune()
         arena.release_preparation()
 
-        assert register_tc_gemv_rope(
-            rope_proj.plan, head_dim=512, rope_dim=64, flags=ensure_persistent_flags(rope_proj)
-        )
+        # Share one Plan handle across two fused-RoPE projections so both invoke the same
+        # flagless _TC_GEMV_ROPE_RUNNERS entry with distinct per-instance persistent_flags.
+        rope_proj_b.plan = rope_proj.plan
+        assert ensure_persistent_flags(rope_proj) is not None
+        assert ensure_persistent_flags(rope_proj_b) is not None
+        assert register_tc_gemv_rope(rope_proj.plan, head_dim=512, rope_dim=64)
+        assert _TC_GEMV_ROPE_RUNNERS[(rope_proj.plan.handle, 512, 64)].tc_flags is None
 
-        # Two same-shape concurrent projections in ParallelProjections own distinct flag tensors.
+        # Two same-shape concurrent projections in ParallelProjections and two fused-RoPE
+        # projections sharing one Plan each own distinct flag tensors.
         assert len(parallel.flag_tensors) == 2
         assert parallel.flag_tensors[0].data_ptr() != parallel.flag_tensors[1].data_ptr()
         assert len(shared_exp.flag_tensors) == 3
         assert len(chain.flag_tensors) == 1
         assert rope_proj.persistent_flags is not None
+        assert rope_proj_b.persistent_flags is not None
+        assert rope_proj.persistent_flags.data_ptr() != rope_proj_b.persistent_flags.data_ptr()
 
         _forbid_zero_u32_async(monkeypatch)
 
@@ -499,13 +514,15 @@ def test_overlapped_and_fused_rope_paths_zero_memset_and_25_replays(monkeypatch)
             pending_exp = shared_exp.start(source)
             pending_chain = chain.start(source)
             r = run_mxfp8_projection_rope(rope_proj, source, angles, head_dim=512, rope_dim=64)
+            r_b = run_mxfp8_projection_rope(rope_proj_b, source, angles, head_dim=512, rope_dim=64)
             e = shared_exp.finish(pending_exp, r)
-            c = chain.finish(pending_chain, r)
+            c = chain.finish(pending_chain, r_b)
             par0_out.copy_(o0)
             par1_out.copy_(o1)
             exp_out.copy_(e)
             chain_out.copy_(c)
             rope_out.copy_(r)
+            rope_b_out.copy_(r_b)
 
         compiled = compile_forward(forward)
         compiled()
@@ -523,11 +540,12 @@ def test_overlapped_and_fused_rope_paths_zero_memset_and_25_replays(monkeypatch)
             *shared_exp.flag_tensors,
             *chain.flag_tensors,
             rope_proj.persistent_flags,
+            rope_proj_b.persistent_flags,
         ]
         try:
             for step in range(25):
                 source.normal_(0.0, 0.125)
-                for buf in (par0_out, par1_out, exp_out, chain_out, rope_out):
+                for buf in (par0_out, par1_out, exp_out, chain_out, rope_out, rope_b_out):
                     buf.fill_(float("nan"))
                 before_alloc = torch.cuda.memory_allocated()
                 graph.replay()
@@ -539,11 +557,285 @@ def test_overlapped_and_fused_rope_paths_zero_memset_and_25_replays(monkeypatch)
                     ref_p0 = p0(source).clone()
                     ref_p1 = p1(source).clone()
                     ref_r = run_mxfp8_projection_rope(rope_proj, source, angles, head_dim=512, rope_dim=64).clone()
+                    ref_r_b = run_mxfp8_projection_rope(rope_proj_b, source, angles, head_dim=512, rope_dim=64).clone()
                     ref_c = chain_bf16(source).clone()
                     torch.cuda.synchronize()
                     torch.testing.assert_close(par0_out, ref_p0, rtol=0, atol=0)
                     torch.testing.assert_close(par1_out, ref_p1, rtol=0, atol=0)
                     torch.testing.assert_close(rope_out, ref_r, rtol=0, atol=0)
+                    torch.testing.assert_close(rope_b_out, ref_r_b, rtol=0, atol=0)
                     torch.testing.assert_close(chain_out, ref_c, rtol=0, atol=0)
+        finally:
+            graph.reset()
+
+
+@pytest.mark.parametrize("mode", ["padded_inv_rope", "run_split_plain", "run_split_inv_rope"])
+@torch.no_grad()
+def test_wo_projection_padded_inv_rope_and_run_split_zero_memset_and_25_replays(monkeypatch, mode):
+    """Padded inverse-RoPE WO and split WO-A/WO-B forward persistent flags with 0 memsets."""
+    _require_persistent_flags_api()
+    torch._dynamo.reset()
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(9505)
+    tokens, groups, width, rank, hidden = 4, 2, 4096, 1024, 5120
+    pad_rows = tokens + 4
+    inv_rope = mode != "run_split_plain"
+    packed = _make_wo_weights(groups, width, rank, hidden, device=device, gen=gen)
+
+    orig_plan = wo_projection.plan
+    forced_cfg = WoProjectionConfig(
+        backend="a16_tc_gemv",
+        decode_tile_n=16,
+        wo_a_split_k=2,
+        wo_b_split_k=2,
+        wo_a_warps=8,
+        wo_b_warps=8,
+        wo_a_dsmem=False,
+        wo_b_dsmem=False,
+    )
+    monkeypatch.setattr(
+        wo_projection,
+        "plan",
+        lambda caps, *, invocation=None, override=None: orig_plan(
+            caps,
+            **({} if invocation is None else {"invocation": invocation}),
+            override=forced_cfg,
+        ),
+    )
+
+    if inv_rope:
+        source = torch.randn((tokens, groups * 8, 512), dtype=torch.bfloat16, device=device, generator=gen) * 0.125
+        positions = torch.arange(tokens, dtype=torch.int64, device=device)
+        cos_sin = torch.randn((16, 64), dtype=torch.float32, device=device, generator=gen)
+        inv_kw = dict(
+            inv_rope=True,
+            heads_per_group=8,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            nope_dim=448,
+            rope_dim=64,
+        )
+    else:
+        source = torch.randn((tokens, groups, width), dtype=torch.bfloat16, device=device, generator=gen) * 0.125
+        positions = None
+        cos_sin = None
+        inv_kw = {}
+
+    out_rows = pad_rows if mode == "padded_inv_rope" else tokens
+    output = torch.empty((out_rows, hidden), dtype=torch.bfloat16, device=device)
+
+    with RecordedPreparationSession(
+        device=device, checkpoint=f"wo-{mode}", workload_schema="persistent-flags", numerical_policy="mxfp8"
+    ) as session:
+        op = PreparedGroupedOutputProjection(
+            source, packed, torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device),
+            session=session, name=f"wo_{mode}", workspace=None, **inv_kw,
+        )
+        op.functional(session=session)
+        session.tune()
+
+        assert op.woa_persistent_flags is not None and op.wob_persistent_flags is not None
+
+        _forbid_zero_u32_async(monkeypatch)
+
+        if mode == "padded_inv_rope":
+            forward = compile_forward(
+                lambda: output.copy_(op(source, positions=positions, cos_sin_cache=cos_sin, pad_rows=pad_rows))
+            )
+        elif mode == "run_split_inv_rope":
+            forward = compile_forward(
+                lambda: output.copy_(
+                    op.run_split(
+                        source,
+                        wo_a=packed.wo_a,
+                        finish_wo_b_fn=lambda _dep: packed.wo_b,
+                        positions=positions,
+                        cos_sin_cache=cos_sin,
+                    )
+                )
+            )
+        else:
+            forward = compile_forward(
+                lambda: output.copy_(
+                    op.run_split(
+                        source,
+                        wo_a=packed.wo_a,
+                        finish_wo_b_fn=lambda _dep: packed.wo_b,
+                    )
+                )
+            )
+        forward()
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with session.capture(), torch.cuda.graph(graph):
+            forward()
+        session.freeze()
+        torch.cuda.synchronize()
+        assert _count_memset_nodes(graph) == 0
+
+        try:
+            for step in range(25):
+                source.normal_(0.0, 0.125, generator=gen)
+                if inv_rope:
+                    positions.copy_(torch.arange(tokens, dtype=torch.int64, device=device) + (step % 8))
+                output.fill_(float("nan"))
+                before_alloc = torch.cuda.memory_allocated()
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_allocated() == before_alloc
+                assert int(op.woa_persistent_flags.sum().item()) == 0
+                assert int(op.wob_persistent_flags.sum().item()) == 0
+                if step in (0, 12, 24):
+                    if inv_rope:
+                        ref = op(source, positions=positions, cos_sin_cache=cos_sin).clone()
+                    else:
+                        ref = op(source).clone()
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(output[:tokens], ref, rtol=0, atol=0)
+        finally:
+            graph.reset()
+
+
+@torch.no_grad()
+def test_preencoded_shared_expert_persistent_flags_zero_memset_and_25_replays(monkeypatch):
+    """Preencoded ConcurrentSharedExpert forwards step 1-2 persistent flags with 0 memsets."""
+    _require_persistent_flags_api()
+    from b12x.preparation import PreparedCall
+    from b12x.quantization import mxfp8
+    from ignition.preparation.tuning import declare
+
+    torch._dynamo.reset()
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(9606)
+    rows, in_dim, out_dim = 4, 2048, 1024
+    forced_mx_cfg = BlockscaledConfig(
+        mode="a16",
+        a16_backend="tc_gemv",
+        tile_n=16,
+        tile_k=64,
+        split_k=4,
+        mma_warps=4,
+        tc_gemv_dsmem=False,
+    )
+    forced_bf16 = dict(BF16_TUNING.encode_config(GemvConfig(backend="tc", split_k=8)))
+
+    w_up = _make_mxfp8_weight(out_dim * 2, in_dim, device=device, gen=gen)
+    w_down = _make_mxfp8_weight(in_dim, out_dim, device=device, gen=gen)
+    w_gate = (torch.randn((256, in_dim), dtype=torch.bfloat16, device=device) * 0.05).contiguous()
+
+    source = (torch.randn((rows, in_dim), dtype=torch.bfloat16, device=device) * 0.125).contiguous()
+    exp_out = torch.empty((rows, in_dim), dtype=torch.bfloat16, device=device)
+    shapes = mxfp8.dense_rows_storage_shapes(rows, in_dim)
+    bases = (
+        torch.empty(shapes[0], dtype=torch.float8_e4m3fn, device=device),
+        torch.empty(shapes[1], dtype=torch.uint8, device=device),
+        torch.empty(shapes[2], dtype=torch.uint8, device=device),
+    )
+    encoded = mxfp8.dense_rows_from_bases(*bases)
+
+    orig_bs_plan = blockscaled.plan
+    monkeypatch.setattr(
+        blockscaled,
+        "plan",
+        lambda query, *, invocation=None, override=None: orig_bs_plan(
+            query,
+            **({} if invocation is None else {"invocation": invocation}),
+            override=(
+                forced_mx_cfg
+                if override is None and getattr(query, "in_features", None) == out_dim
+                else override
+            ),
+        ),
+    )
+
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device, checkpoint="preencoded-shared-flags", workload_schema="persistent-flags", numerical_policy="mxfp8"
+    ) as session:
+        session.register_scratch(arena)
+        encoder = mxfp8.plan(
+            mxfp8.query_from_call(
+                source, encoded.values, encoded.scale_rows, encoded.scale_mma, min_amax=1e-4, release_dependents=True
+            )
+        )
+        declare(
+            session,
+            (
+                encoder.request(
+                    name="encoder",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(source, encoded.values, encoded.scale_rows, encoded.scale_mma)
+                    ),
+                ),
+            ),
+        )
+        mlp = PreparedMLP(
+            source,
+            MLPWeights(gate_up=w_up, down=w_down),
+            torch.empty((rows, out_dim * 2), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, out_dim), dtype=torch.bfloat16, device=device),
+            torch.empty_like(exp_out),
+            session=session,
+            name="preencoded_shared_mlp",
+            workspace=arena,
+            activation_mode="auto",
+            encoded=encoded,
+        )
+        gate_proj = UnquantizedProjection(
+            source, w_gate, torch.empty((rows, 256), dtype=torch.bfloat16, device=device),
+            session=session, name="preencoded_shared_gate", plan_override=forced_bf16,
+        )
+        shared_exp = ConcurrentSharedExpert(
+            mlp,
+            parallel_plans=(encoder,),
+            session=session,
+            workspace=arena,
+            gate_projection=gate_proj,
+            accept_external_encoded=True,
+        )
+        shared_exp.functional(session=session)
+
+        session.tune()
+        arena.release_preparation()
+
+        assert len(shared_exp.flag_tensors) == 2
+        assert shared_exp.flag_indices == [-1, 0, 1]
+
+        _forbid_zero_u32_async(monkeypatch)
+
+        def forward():
+            mxfp8.quantize_dense_rows(source, *bases, plan=encoder)
+            pending = shared_exp.start(source, encoded_bases=bases)
+            out = shared_exp.finish(pending, source)
+            exp_out.copy_(out)
+
+        compiled = compile_forward(forward)
+        compiled()
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with session.capture(), torch.cuda.graph(graph):
+            compiled()
+        session.freeze()
+        torch.cuda.synchronize()
+        assert _count_memset_nodes(graph) == 0
+
+        try:
+            for step in range(25):
+                source.normal_(0.0, 0.125)
+                exp_out.fill_(float("nan"))
+                before_alloc = torch.cuda.memory_allocated()
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_allocated() == before_alloc
+                for flag in shared_exp.flag_tensors:
+                    assert int(flag.sum().item()) == 0
+                if step in (0, 12, 24):
+                    mxfp8.quantize_dense_rows(source, *bases, plan=encoder)
+                    ref_pending = shared_exp.start(source, encoded_bases=bases)
+                    ref = shared_exp.finish(ref_pending, source).clone()
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(exp_out, ref, rtol=0, atol=0)
         finally:
             graph.reset()

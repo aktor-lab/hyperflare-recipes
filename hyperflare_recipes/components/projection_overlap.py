@@ -30,15 +30,10 @@ from ignition.preparation.tuning import register_finalizer
 _TC_GEMV_ROPE_RUNNERS: dict[tuple[int, int, int], blockscaled.TcGemvRopeRunner] = {}
 
 
-def register_tc_gemv_rope(
-    plan, *, head_dim: int, rope_dim: int = 64, flags: torch.Tensor | None = None
-) -> bool:
-    """Precompile a fused-RoPE MXFP8 TC-GEMV runner if `plan` selected tc_gemv."""
-    extra = {}
-    if flags is not None and hasattr(blockscaled, "allocate_persistent_flags"):
-        extra["flags"] = flags
+def register_tc_gemv_rope(plan, *, head_dim: int, rope_dim: int = 64) -> bool:
+    """Precompile a flagless fused-RoPE MXFP8 TC-GEMV runner if `plan` selected tc_gemv."""
     runner = blockscaled.prepare_tc_gemv_rope(
-        plan, head_dim=int(head_dim), rope_dim=int(rope_dim), **extra
+        plan, head_dim=int(head_dim), rope_dim=int(rope_dim)
     )
     if runner is None:
         return False

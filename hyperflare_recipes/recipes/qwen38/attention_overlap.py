@@ -118,9 +118,6 @@ class ConcurrentAttention:
     def _finalize_functional(self):
         self.workspace_bytes = self.workspace.numel()
         self.projection_workspace_bytes = tuple(t.numel() for t in self.projection_workspaces)
-        self.flag_tensors, self.flag_indices = pack_persistent_flags(
-            [ensure_persistent_flags(projection) for projection in self.projections]
-        )
         self.outputs = self.workspace = self.projection_workspaces = None
         self.arena = None
 

@@ -404,40 +404,70 @@ def test_sm103_projection_wrappers_dispatch_flagged_ops(monkeypatch):
     assert len(bf16_plain) == 1
 
 
-def test_register_tc_gemv_rope_passes_caller_flags_and_omits_when_unsupported(monkeypatch):
-    captured = []
+def test_register_tc_gemv_rope_caches_flagless_runner_and_passes_per_call_flags(monkeypatch):
+    import inspect
+
+    assert "flags" not in inspect.signature(projection_overlap.register_tc_gemv_rope).parameters
+
+    prepared_calls = []
+    run_calls = []
     monkeypatch.setattr(
         projection_overlap,
         "blockscaled",
         SimpleNamespace(
             allocate_persistent_flags=lambda plan, *, device=None: None,
-            prepare_tc_gemv_rope=lambda plan, *, head_dim, rope_dim=64, flags=None: (
-                captured.append((plan.handle, head_dim, rope_dim, flags)) or SimpleNamespace(tc_flags=flags)
+            prepare_tc_gemv_rope=lambda plan, *, head_dim, rope_dim=64: (
+                prepared_calls.append((plan.handle, head_dim, rope_dim)) or SimpleNamespace(tc_flags=None)
+            ),
+            run_tc_gemv_rope=lambda entry, src, vals, sc, out, angles, ws, *, stream=None, flags=None: (
+                run_calls.append((entry, flags))
             ),
         ),
     )
 
     plan = _FakePlan(301, SimpleNamespace(persistent_flags_bytes=128, device=_cuda_device_stub()))
     caller_flags = torch.zeros(32, dtype=torch.uint32)
+    src = torch.zeros((2, 64), dtype=torch.bfloat16)
+    vals = torch.zeros((512, 64), dtype=torch.uint8)
+    scales = torch.zeros((512, 2), dtype=torch.uint8)
+    out = torch.zeros((2, 512), dtype=torch.bfloat16)
+    angles = torch.zeros((2, 64), dtype=torch.float32)
+    ws = torch.zeros(64, dtype=torch.uint8)
     try:
-        assert projection_overlap.register_tc_gemv_rope(plan, head_dim=512, rope_dim=64, flags=caller_flags)
-        assert captured[-1] == (301, 512, 64, caller_flags)
+        assert projection_overlap.register_tc_gemv_rope(plan, head_dim=512, rope_dim=64)
+        assert prepared_calls == [(301, 512, 64)]
+        runner = projection_overlap._TC_GEMV_ROPE_RUNNERS[(301, 512, 64)]
+        assert runner.tc_flags is None
+
+        projection_overlap._run_mxfp8_with_rope(
+            src, vals, scales, None, None, 0, out, ws, 301, angles, 512, 64, None, flags=caller_flags
+        )
+        assert len(run_calls) == 1
+        assert run_calls[0] == (runner, caller_flags)
     finally:
         projection_overlap._TC_GEMV_ROPE_RUNNERS.pop((301, 512, 64), None)
 
-    legacy_captured = []
+    legacy_prepared = []
+    legacy_runs = []
     monkeypatch.setattr(
         projection_overlap,
         "blockscaled",
         SimpleNamespace(
             prepare_tc_gemv_rope=lambda plan, *, head_dim, rope_dim=64: (
-                legacy_captured.append((plan.handle, head_dim, rope_dim)) or SimpleNamespace()
+                legacy_prepared.append((plan.handle, head_dim, rope_dim)) or SimpleNamespace()
+            ),
+            run_tc_gemv_rope=lambda entry, src, vals, sc, out, angles, ws, *, stream=None: (
+                legacy_runs.append(entry)
             ),
         ),
     )
     try:
-        assert projection_overlap.register_tc_gemv_rope(plan, head_dim=512, rope_dim=64, flags=caller_flags)
-        assert legacy_captured == [(301, 512, 64)]
+        assert projection_overlap.register_tc_gemv_rope(plan, head_dim=512, rope_dim=64)
+        assert legacy_prepared == [(301, 512, 64)]
+        projection_overlap._run_mxfp8_with_rope(
+            src, vals, scales, None, None, 0, out, ws, 301, angles, 512, 64, None, flags=caller_flags
+        )
+        assert len(legacy_runs) == 1
     finally:
         projection_overlap._TC_GEMV_ROPE_RUNNERS.pop((301, 512, 64), None)
 
@@ -692,8 +722,8 @@ def test_tc_gemv_rope_cache_miss_never_allocates_persistent_flags_and_index_side
         "blockscaled",
         SimpleNamespace(
             allocate_persistent_flags=lambda plan, *, device=None: None,
-            prepare_tc_gemv_rope=lambda plan, *, head_dim, rope_dim=64, flags=None: (
-                prepare_calls.append((plan.handle, head_dim, rope_dim, flags))
+            prepare_tc_gemv_rope=lambda plan, *, head_dim, rope_dim=64: (
+                prepare_calls.append((plan.handle, head_dim, rope_dim))
                 or SimpleNamespace(tc_flags_bytes=128)
             ),
             run_tc_gemv_rope=lambda entry, src, vals, sc, out, angles, ws, *, stream=None, flags=None: (
@@ -752,11 +782,11 @@ def test_tc_gemv_rope_cache_miss_never_allocates_persistent_flags_and_index_side
 
     projection_overlap._TC_GEMV_ROPE_RUNNERS.pop((711, 128, 64), None)
     try:
-        # First call hits cache miss -> register_tc_gemv_rope runs with flags=None and no persistent_zeros.
+        # First call hits cache miss -> register_tc_gemv_rope prepares a flagless runner with no persistent_zeros.
         chain_l0._run_query_core(query_low, source, angles, (), out_l0, ws, iw_out, None, None, ())
         # Second layer shares plan handle 711 and must pass its own distinct flags_l1 without aliasing.
         chain_l1._run_query_core(query_low, source, angles, (), out_l1, ws, iw_out, None, None, ())
-        assert prepare_calls == [(711, 128, 64, None)]
+        assert prepare_calls == [(711, 128, 64)]
         assert len(run_rope_calls) == 2
         assert run_rope_calls[0][2] is flags_l0
         assert run_rope_calls[1][2] is flags_l1
@@ -770,7 +800,7 @@ def test_tc_gemv_rope_cache_miss_never_allocates_persistent_flags_and_index_side
             "blockscaled",
             SimpleNamespace(
                 allocate_persistent_flags=lambda plan, *, device=None: None,
-                prepare_tc_gemv_rope=lambda plan, *, head_dim, rope_dim=64, flags=None: None,
+                prepare_tc_gemv_rope=lambda plan, *, head_dim, rope_dim=64: None,
             ),
         )
         monkeypatch.setattr(projection_overlap, "run_quantized_dense_rope", lambda *a, **kw: False)
