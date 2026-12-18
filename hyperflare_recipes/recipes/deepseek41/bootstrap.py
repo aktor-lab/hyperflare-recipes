@@ -601,12 +601,18 @@ class PreparationConfig(BasePreparationConfig):
                 else NON_AR_PACKED_PREFILL_MAX_TOKENS
             )
         )
+        candidates_kw = (
+            {"candidates": policy.prefill.packed_prefill_candidates}
+            if (policy is not None and policy.prefill.packed_prefill_candidates is not None)
+            else {}
+        )
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=self.request_capacity,
             prefill_chunk_size=self.prefill_chunk_size,
             max_tokens=max_tokens,
+            **candidates_kw,
         )
 
     @property
@@ -1344,7 +1350,13 @@ def _capture_collective_target(collective, prefill_collective):
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
     """Release tuning, example, and compiled-program owners before retiring scratch pools."""
     if tight_tp3_resident:
-        session.clear_tuning_owners()
+        clear_tuning_owners = getattr(session, "clear_tuning_owners", None)
+        if callable(clear_tuning_owners):
+            clear_tuning_owners()
+        else:
+            clear_private_tuning_owners = getattr(session, "_clear_tuning_owners", None)
+            if callable(clear_private_tuning_owners):
+                clear_private_tuning_owners()
     if hasattr(session, "release_example_owners"):
         session.release_example_owners()
     if hasattr(session, "reclaim_programs"):
