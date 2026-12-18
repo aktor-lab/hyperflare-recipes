@@ -3344,6 +3344,7 @@ class PreparedLayer:
         push_v2_peer_ptrs=None,
         prev_full_layer_mega=False,
         next_is_engram=False,
+        ffn_overlaps_roce: bool | None = None,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -5248,7 +5249,14 @@ class PreparedLayer:
                 and tokens >= 1024
             )
             self.prefill_shared_preinit_scatter = False
-            roce_reserve_sms = _roce_reserve_sms(runtime) if workspace.overlap else 0
+            # Deferred half-1 MLP ReduceScatter in row_shard_roce_asym registers cr_mlp_1
+            # in parallel with self.experts.plan even on layers without Engram FFN overlap.
+            overlaps_roce = (
+                bool(workspace.overlap)
+                if ffn_overlaps_roce is None
+                else bool(ffn_overlaps_roce or (workspace.overlap and self.row_shard_roce_asym and self.defer_mlp_b))
+            )
+            roce_reserve_sms = _roce_reserve_sms(runtime) if (workspace.overlap and overlaps_roce) else 0
             self.experts = PreparedRoutedExperts(
                 ffn_experts_source,
                 weights.experts.experts,
