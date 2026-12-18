@@ -715,11 +715,12 @@ def packed_out_workspace(source, values, scales, global_scale, activation_scale,
         if hasattr(blockscaled, "allocate_persistent_flags"):
             # Ensure blockscaled._ops custom ops are registered before invoking the flagged op.
             getattr(blockscaled, "out_workspace")
-            torch.ops.b12x.blockscaled_bf16_out_workspace_flags(
-                source, values, scales, global_scale, activation_scale, out, workspace, flags,
-                global_scale_kind, stream, plan_handle, required_mode,
-            )
-            return
+            if hasattr(torch.ops.b12x, "blockscaled_bf16_out_workspace_flags"):
+                torch.ops.b12x.blockscaled_bf16_out_workspace_flags(
+                    source, values, scales, global_scale, activation_scale, out, workspace, flags,
+                    global_scale_kind, stream, plan_handle, required_mode,
+                )
+                return
     from b12x.gemm.blockscaled import out_workspace as _out_workspace
 
     _out_workspace(source, values, scales, global_scale, activation_scale, out, workspace,

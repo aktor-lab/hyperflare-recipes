@@ -35,32 +35,13 @@ def register_tc_gemv_rope(
 ) -> bool:
     """Precompile a fused-RoPE MXFP8 TC-GEMV runner if `plan` selected tc_gemv."""
     extra = {}
-    has_persistent_flags = hasattr(blockscaled, "allocate_persistent_flags")
-    if has_persistent_flags and flags is not None:
+    if flags is not None and hasattr(blockscaled, "allocate_persistent_flags"):
         extra["flags"] = flags
     runner = blockscaled.prepare_tc_gemv_rope(
         plan, head_dim=int(head_dim), rope_dim=int(rope_dim), **extra
     )
     if runner is None:
         return False
-    if has_persistent_flags and runner.tc_flags is None:
-        prepared = getattr(plan, "prepared", None) or getattr(plan, "_prepared", None)
-        state = None if prepared is None else getattr(prepared, "state", prepared)
-        nbytes = int(
-            getattr(runner, "tc_flags_bytes", 0)
-            or getattr(state, "persistent_flags_bytes", 0)
-            or 0
-        )
-        device = getattr(state, "device", None) or getattr(
-            getattr(state, "capacity", None), "device", None
-        )
-        if nbytes > 0 and device is not None and device.type == "cuda":
-            if nbytes % 4 != 0:
-                raise ValueError(f"persistent_flags_bytes must be a multiple of 4, got {nbytes}")
-            from dataclasses import replace as dc_replace
-            from ignition.preparation.persistent import persistent_zeros
-
-            runner = dc_replace(runner, tc_flags=persistent_zeros((nbytes // 4,), torch.uint32, device))
     _TC_GEMV_ROPE_RUNNERS[(plan.handle, int(head_dim), int(rope_dim))] = runner
     return True
 
@@ -85,7 +66,7 @@ def _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_k
         except Exception:
             plan = None
         if plan is not None and register_tc_gemv_rope(
-            plan, head_dim=head_dim, rope_dim=rope_dim, flags=flags
+            plan, head_dim=head_dim, rope_dim=rope_dim
         ):
             entry = _TC_GEMV_ROPE_RUNNERS.get((plan_handle, head_dim, rope_dim))
     if (entry is not None and source.stride(-1) == 1 and output.is_contiguous()
@@ -139,7 +120,7 @@ def _mxfp8_projection_rope_flags(
     source: torch.Tensor, values: torch.Tensor, scales: torch.Tensor,
     gain: torch.Tensor | None, activation_scale: torch.Tensor | None,
     scale_kind: int, output: torch.Tensor, workspace: torch.Tensor, flags: torch.Tensor,
-    plan_handle: int, angles: torch.Tensor, head_dim: int, rope_dim: int,
+    plan_handle: int, angles: torch.Tensor | None, head_dim: int, rope_dim: int,
 ) -> None:
     _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_kind,
                          output, workspace, plan_handle, angles, head_dim, rope_dim,
@@ -1027,7 +1008,7 @@ class ConcurrentAttentionAux:
                 self.q_owner.plan, head_dim=self.q_head_dim, rope_dim=self.rope_dim, rope_split=True
             )
         elif not register_tc_gemv_rope(
-            self.q_owner.plan, head_dim=self.q_head_dim, rope_dim=self.rope_dim, flags=self.q_flags
+            self.q_owner.plan, head_dim=self.q_head_dim, rope_dim=self.rope_dim
         ):
             register_dense_gemm_rope(
                 self.q_owner.plan, head_dim=self.q_head_dim, rope_dim=self.rope_dim, rope_split=True
@@ -1039,7 +1020,7 @@ class ConcurrentAttentionAux:
             iw_flags = ensure_persistent_flags(self.iw_owner)
             self.flag_tensors, self.flag_indices = pack_persistent_flags((self.q_flags, iq_flags, iw_flags))
             if not register_tc_gemv_rope(
-                self.iq_owner.plan, head_dim=self.iq_head_dim, rope_dim=self.rope_dim, flags=iq_flags
+                self.iq_owner.plan, head_dim=self.iq_head_dim, rope_dim=self.rope_dim
             ):
                 register_dense_gemm_rope(
                     self.iq_owner.plan, head_dim=self.iq_head_dim, rope_dim=self.rope_dim, rope_split=True

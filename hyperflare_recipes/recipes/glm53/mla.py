@@ -484,7 +484,7 @@ class QueryChain:
         return items
 
     def run(self, source, query, absorbed, gathered, workspace, encoded, extra_weights=(), *, flags=None):
-        from hyperflare_recipes.components.sm103_projection import packed_out_workspace, _dense_out_workspace
+        from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace, _dense_out_workspace
 
         step = query.shape[0]
         total_rows = source.shape[0]
@@ -525,17 +525,16 @@ class QueryChain:
                 idx = 1 if extra_weights else 0
                 _dense_out_workspace(src_slice, w, output, workspace, self.projection.plan.handle)
             else:
-                from b12x.gemm import bf16_gemv
-
                 w = extra_weights[0] if extra_weights else self.projection.weight
                 idx = 1 if extra_weights else 0
-                mm_extra = {}
-                if proj_flags is not None:
-                    mm_extra["flags"] = proj_flags
-                    if workspace is not None and workspace.numel() > 0:
-                        mm_extra["workspace"] = workspace
-                bf16_gemv.mm(src_slice, w, out=output, plan=self.projection.plan,
-                             bias=self.projection.bias, **mm_extra)
+                bf16_out(
+                    src_slice,
+                    w,
+                    output,
+                    self.projection.plan.handle,
+                    flags=proj_flags,
+                    workspace=workspace,
+                )
             absorb_w = None
             if extra_weights:
                 rem = extra_weights[idx:]
