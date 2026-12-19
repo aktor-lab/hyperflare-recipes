@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import struct
 
@@ -56,7 +57,8 @@ from hyperflare_recipes.recipes.muse_glimmer.weights import (
 )
 
 GIB = 1 << 30
-REAL_SNAPSHOT = Path("/data/hf/meta-models/Muse-Glimmer-1.5-30B")
+_REAL_SNAPSHOT_ENV = os.environ.get("FLARE_MUSE_GLIMMER_SNAPSHOT")
+REAL_SNAPSHOT = Path(_REAL_SNAPSHOT_ENV) if _REAL_SNAPSHOT_ENV else None
 
 
 def _u32_to_i32(value: int) -> torch.Tensor:
@@ -489,9 +491,9 @@ def test_fail_closed_config_rejections():
 
 
 def test_real_muse_glimmer_1p5_30b_checkpoint_metadata_and_frontend():
-    """Validate real /data/hf/meta-models/Muse-Glimmer-1.5-30B metadata, template patch, and vision count."""
-    if not (REAL_SNAPSHOT / "config.json").is_file():
-        pytest.skip("requires local /data/hf/meta-models/Muse-Glimmer-1.5-30B snapshot")
+    """Validate real Muse-Glimmer-1.5-30B snapshot metadata, template patch, and vision count when configured."""
+    if REAL_SNAPSHOT is None or not (REAL_SNAPSHOT / "config.json").is_file():
+        pytest.skip("requires FLARE_MUSE_GLIMMER_SNAPSHOT pointing to a local Muse-Glimmer-1.5-30B snapshot")
 
     cfg = ModelConfig.load(REAL_SNAPSHOT)
     assert not cfg.is_exl3

@@ -202,8 +202,8 @@ RECIPE = Recipe(
     checkpoints=(
         Checkpoint(
             alias="muse-glimmer-1.5-30b-exl3",
-            repository="/data/models/Muse-Glimmer-1.5-30B-EXL3-4.0bpw",
-            revision="local",
+            repository="aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw",
+            revision="6bde2c8243cf70cbd072e7254fb5570f8c280f54",
             architecture="MuseGlimmerForConditionalGeneration",
             stored_bytes=_EXL3_4BPW_STORED_BYTES,
             device_bytes=_EXL3_4BPW_TEXT_BYTES,
