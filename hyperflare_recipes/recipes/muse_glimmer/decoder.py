@@ -21,7 +21,12 @@ from hyperflare_recipes.components.muse_glimmer_kernels import (
     op_exl3_post_swiglu_pre_had128,
 )
 from hyperflare_recipes.components.paged_resume import PreparedResume as _PreparedResume
-from hyperflare_recipes.components.trellis_linear import PreparedTrellisProjection, TrellisStaging
+from hyperflare_recipes.components.trellis_linear import (
+    PreparedTrellisProjection,
+    TrellisStaging,
+    _device_sm_count,
+    trellis_c_tmp_elements,
+)
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
 from .attention import AttentionScratch, PreparedAttention
@@ -56,6 +61,7 @@ class Scratch:
         *,
         kv_dtype: torch.dtype | str = torch.float8_e4m3fn,
         buffers=None,
+        allocate_trellis_staging: bool = True,
     ) -> Scratch:
         from ignition.preparation.scratch import GraphBufferPool
 
@@ -92,21 +98,27 @@ class Scratch:
         )
         mlp_gate = feedforward_cursor.zeros((tokens, local_inter), torch.bfloat16)
         mlp_up = feedforward_cursor.zeros((tokens, local_inter), torch.bfloat16)
-        mlp_act = feedforward_cursor.zeros((tokens, local_inter), torch.bfloat16)
+        # PreparedFeedForward computes silu(gate) * up functionally and passes mlp_act only as a
+        # declaration operand to down_proj, never writing it concurrently with mlp_gate.
+        mlp_act = mlp_gate if config.is_exl3 else feedforward_cursor.zeros((tokens, local_inter), torch.bfloat16)
         mlp_partial = feedforward_cursor.zeros((tokens, config.hidden), torch.bfloat16)
-        mlp_output = feedforward_cursor.zeros((tokens, config.hidden), torch.bfloat16)
+        mlp_output = mlp_partial if shard.world_size == 1 else feedforward_cursor.zeros((tokens, config.hidden), torch.bfloat16)
         root_buffers.join(attention_cursor, feedforward_cursor)
 
         trellis = None
-        if config.is_exl3:
+        if config.is_exl3 and allocate_trellis_staging:
             max_in_elems = max(tokens * max(config.hidden, local_inter), samples * config.hidden)
             max_out_elems = max(tokens * max(config.hidden, local_inter), samples * vocab_width)
+            sms = _device_sm_count(torch.device(device))
+            c_tmp_elems = max(
+                trellis_c_tmp_elements(tokens, max(config.hidden, local_inter), sms=sms),
+                trellis_c_tmp_elements(samples, vocab_width, sms=sms),
+            )
             trellis = TrellisStaging.allocate(
                 max_in_elems,
                 max_out_elems,
                 device,
-                max_rows=max(tokens, samples),
-                max_out_features=max(local_inter, vocab_width),
+                c_tmp_elements=c_tmp_elems,
                 buffers=root_buffers,
             )
 

@@ -396,11 +396,10 @@ def _device_sm_count(device: torch.device) -> int:
     return 256
 
 
-def _shared_c_tmp(session, device: torch.device, min_elements: int) -> torch.Tensor:
-    """Share one contiguous FP32 split-K accumulation buffer across all trellis plans in a session."""
+def reserve_shared_c_tmp(session, device: torch.device, elements: int) -> torch.Tensor:
+    """Pre-allocate one exact-sized shared FP32 split-K buffer for a session and device."""
     ordinal = 0 if device.index is None else int(device.index)
-    # 8,388,608 float32 elements (32 MiB) is the exact worst-case ceiling across SM120/SM121.
-    target = max(int(min_elements), 8 * 1024 * 1024)
+    target = max(int(elements), 1)
     if session is None:
         return torch.empty(target, dtype=torch.float32, device=device)
     by_device = _SESSION_C_TMPS.get(session)
@@ -412,6 +411,33 @@ def _shared_c_tmp(session, device: torch.device, min_elements: int) -> torch.Ten
         buf = torch.empty(target, dtype=torch.float32, device=device)
         by_device[ordinal] = buf
     return buf
+
+
+def _shared_c_tmp(session, device: torch.device, min_elements: int) -> torch.Tensor:
+    """Share one contiguous FP32 split-K accumulation buffer across all trellis plans in a session."""
+    ordinal = 0 if device.index is None else int(device.index)
+    needed = int(min_elements)
+    if session is not None:
+        by_device = _SESSION_C_TMPS.get(session)
+        if by_device is not None:
+            buf = by_device.get(ordinal)
+            if buf is not None and buf.numel() >= needed:
+                return buf
+    # 8,388,608 float32 elements (32 MiB) avoids reallocation when callers do not pre-reserve.
+    return reserve_shared_c_tmp(session, device, max(needed, 8 * 1024 * 1024))
+
+
+def release_shared_hadamard_scratch(session, device: torch.device) -> None:
+    """Unbind tuning-only FP16 pre-scale scratch from the session's shared Hadamard128Transform."""
+    if session is None:
+        return
+    by_device = _SESSION_HADAMARD.get(session)
+    if by_device is None:
+        return
+    ordinal = 0 if device.index is None else int(device.index)
+    transform = by_device.get(ordinal)
+    if transform is not None:
+        transform.bind_scratch(None)
 
 
 def _shared_hadamard(session, device: torch.device) -> Hadamard128Transform:
@@ -450,14 +476,18 @@ class TrellisStaging:
         *,
         max_rows: int = 4096,
         max_out_features: int = 202112,
+        c_tmp_elements: int | None = None,
         buffers=None,
     ) -> TrellisStaging:
-        sms = _device_sm_count(device)
-        aligned_out = ((int(max_out_features) + 511) // 512) * 512
-        c_tmp_elems = max(
-            trellis_c_tmp_elements(max_rows, max_out_features, sms=sms),
-            trellis_c_tmp_elements(max_rows, aligned_out, sms=sms),
-        )
+        if c_tmp_elements is not None:
+            c_tmp_elems = max(int(c_tmp_elements), 1)
+        else:
+            sms = _device_sm_count(device)
+            aligned_out = ((int(max_out_features) + 511) // 512) * 512
+            c_tmp_elems = max(
+                trellis_c_tmp_elements(max_rows, max_out_features, sms=sms),
+                trellis_c_tmp_elements(max_rows, aligned_out, sms=sms),
+            )
 
         def alloc(shape, dtype):
             if buffers is None:

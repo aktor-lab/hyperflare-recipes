@@ -80,6 +80,8 @@ class AttentionScratch:
             (tokens + max(window, 0) + PAGE_TOKENS - 1) // PAGE_TOKENS,
             requests * ((max(window, 0) + max_draft_tokens + PAGE_TOKENS - 1) // PAGE_TOKENS),
         )
+        partial = zeros(tokens, config.hidden)
+        output = partial if shard.world_size == 1 else zeros(tokens, config.hidden)
         return cls(
             projected=zeros(0, 0) if config.is_exl3 else zeros(tokens, q_width + kv_width + v_width + g_width),
             q_proj=zeros(tokens, q_width),
@@ -91,8 +93,8 @@ class AttentionScratch:
             value=zeros(tokens, kv_heads, geometry.value_dim),
             attended=zeros(tokens, heads, geometry.value_dim),
             gated=zeros(tokens, heads, geometry.value_dim),
-            partial=zeros(tokens, config.hidden),
-            output=zeros(tokens, config.hidden),
+            partial=partial,
+            output=output,
             window_key=zeros(pages, PAGE_TOKENS, kv_heads, geometry.key_dim, dtype=resolved_kv),
             window_value=zeros(pages, PAGE_TOKENS, kv_heads, geometry.value_dim, dtype=resolved_kv),
         )

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import partial
+import gc
 import hashlib
 import json
 from pathlib import Path
@@ -50,6 +51,12 @@ from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
     PromptScoring,
     prefill_modes,
+)
+from hyperflare_recipes.components.trellis_linear import (
+    _device_sm_count,
+    release_shared_hadamard_scratch,
+    reserve_shared_c_tmp,
+    trellis_c_tmp_elements,
 )
 
 from .config import PAGE_TOKENS
@@ -221,7 +228,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             storage=core_storage,
             maximum_pages=total_memory // page_bytes(weights.config, shard, kv_dtype=kv_dtype),
             maximum_rows=total_memory // layout.row_bytes,
-            backed_slots=min(state_rows + 1, 1 + 2 * slots),
+            backed_slots=min(state_rows + 1, 1 + slots) if core_storage is not None else None,
             kv_dtype=kv_dtype,
             dflash=config.dflash,
         )
@@ -304,9 +311,26 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         session.__enter__()
         arena = ScratchArena(device, overlap=config.stream_overlap)
         session.register_scratch(arena)
+        shared_c_tmp = None
+        if weights.config.is_exl3:
+            sms = _device_sm_count(device)
+            local_inter = weights.config.intermediate // shard.world_size
+            _, _, vocab_width = weights.config.vocabulary_partition(shard)
+            max_c_tmp_elems = max(
+                trellis_c_tmp_elements(tokens, max(weights.config.hidden, local_inter), sms=sms),
+                trellis_c_tmp_elements(
+                    max(1, config.decode_samples, draft_rows, slots, tokens if config.prompt_logprobs else 1),
+                    vocab_width,
+                    sms=sms,
+                ),
+            )
+            with (
+                core_storage.retained_storage()
+                if core_storage is not None
+                else _NullScratchPool()
+            ):
+                shared_c_tmp = reserve_shared_c_tmp(session, device, max_c_tmp_elems)
         graph_buffers, private_buffers = (GraphBufferPool(device, chunk_bytes=2 << 20) for _ in range(2))
-        target_buffers = GraphBufferPool(device, chunk_bytes=2 << 20) if config.dflash else None
-        context_buffers = GraphBufferPool(device, chunk_bytes=2 << 20) if config.dflash else None
         scratch_pool_ctx = (
             core_storage.scratch_pool()
             if core_storage is not None
@@ -321,6 +345,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 device,
                 kv_dtype=kv_dtype,
                 buffers=graph_buffers.cursor(),
+                allocate_trellis_staging=False,
             )
             decode_storage = Scratch.allocate(
                 weights.config,
@@ -330,6 +355,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 device,
                 kv_dtype=kv_dtype,
                 buffers=graph_buffers.cursor(),
+                allocate_trellis_staging=False,
             )
         buffers = dict(
             inputs.buffers(),
@@ -541,35 +567,49 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         transient_ctx = core_storage.transient() if core_storage is not None else _NullScratchPool()
         with transient_ctx:
             tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+    graph_buffer_bytes = graph_buffers.nbytes
+    if weights.config.is_exl3:
+        release_shared_hadamard_scratch(session, device)
+    prefill_storage = decode_storage = scratch = m = decoder = batch = None
+    graph_buffers = None
+    _release_preparation_session_owners(session)
+    arena.release_preparation()
+    if core_storage is not None:
+        if (
+            getattr(core_storage, "_retained_storage_depth", 0) == 0
+            and getattr(core_storage, "_retained_pool", None) is not None
+        ):
+            core_storage._retained_pool = None
+        gc.collect()
+        torch.cuda.synchronize(device)
+        scratch_pool.retire(discard_unbacked=True)
+    release_unused()
+    gc.collect()
+    _clear_ws = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+    if callable(_clear_ws):
+        _clear_ws()
+    torch.cuda.empty_cache()
+    if core_storage is not None and hasattr(core_storage, "seal_low_window"):
+        core_storage.seal_low_window()
     stream = torch.cuda.Stream(device=device)
     graph_pool = None if core_storage is None else core_storage.graph_pool.id
-    if config.compile_decoder:
-        scratch_pool.release_backing()
-
-    def materialize():
-        scratch_pool.materialize()
-        pool.clear_for_preparation()
-
-    try:
-        graphs, compiled = capture_forwards(
-            forwards,
-            signatures,
-            session=session,
-            device=device,
-            stream=stream,
-            pool=graph_pool,
-            collective=collective,
-            coordinator=coordinator,
-            compile_decoder=config.compile_decoder,
-            progress=progress,
-            cache_root=config.kernel_cache,
-            retain_graphs=config.retain_graphs,
-            materialize=materialize,
-            warmup_storage=core_storage,
-            compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative"),
-        )
-    finally:
-        scratch_pool.materialize()
+    graphs, compiled = capture_forwards(
+        forwards,
+        signatures,
+        session=session,
+        device=device,
+        stream=stream,
+        pool=graph_pool,
+        collective=collective,
+        coordinator=coordinator,
+        compile_decoder=config.compile_decoder,
+        progress=progress,
+        cache_root=config.kernel_cache,
+        retain_graphs=config.retain_graphs,
+        materialize=pool.clear_for_preparation,
+        warmup_storage=core_storage,
+        compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative"),
+    )
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
@@ -618,7 +658,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         completion_output_bytes=completion.nbytes,
         operator_scratch_bytes=arena.nbytes,
         graphs=len(graphs),
-        graph_buffer_bytes=graph_buffers.nbytes,
+        graph_buffer_bytes=graph_buffer_bytes,
         private_buffer_bytes=private_buffers.nbytes,
         prefill_capacities=prefills,
         free_device_bytes=free,
@@ -647,18 +687,16 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         )
     channels = (collective, prefill_collective, vocabulary_collective, embedding_collective)
     disposable = [
-        prefill_storage,
-        decode_storage,
         arena.tensor,
         metadata,
-        graph_buffers.chunks,
         private_buffers.chunks,
     ]
+    if shared_c_tmp is not None:
+        disposable.append(shared_c_tmp)
     if speculation is not None:
-        disposable.extend((target_buffers.chunks, context_buffers.chunks))
         memory.update(
-            speculative_buffer_bytes=target_buffers.nbytes,
-            context_buffer_bytes=context_buffers.nbytes,
+            speculative_buffer_bytes=0,
+            context_buffer_bytes=0,
         )
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
@@ -695,8 +733,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             commands,
             arena,
             forwards,
-            prefill_storage,
-            decode_storage,
+            shared_c_tmp,
             metadata,
             compiled,
             stream,
@@ -704,15 +741,26 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             session,
             coordinator,
             *channels,
-            scratch_pool,
-            graph_buffers,
             private_buffers,
-            target_buffers,
-            context_buffers,
             speculation,
         ),
         close_resources=tuple(c for c in (*channels, scoring) if c is not None),
     )
+
+
+def _release_preparation_session_owners(session) -> None:
+    """Release tuning, example, and compiled-program owners before retiring scratch pools."""
+    clear_tuning_owners = getattr(session, "clear_tuning_owners", None)
+    if callable(clear_tuning_owners):
+        clear_tuning_owners()
+    else:
+        clear_private_tuning_owners = getattr(session, "_clear_tuning_owners", None)
+        if callable(clear_private_tuning_owners):
+            clear_private_tuning_owners()
+    if hasattr(session, "release_example_owners"):
+        session.release_example_owners()
+    if hasattr(session, "reclaim_programs"):
+        session.reclaim_programs()
 
 
 class _NullScratchPool:
@@ -726,4 +774,7 @@ class _NullScratchPool:
         pass
 
     def materialize(self):
+        pass
+
+    def retire(self, *, discard_unbacked=False):
         pass

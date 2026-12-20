@@ -733,3 +733,73 @@ def test_prepared_decoder_fused_exl3_layer_uses_layer_weights_field_names(monkey
     _sampled, logits, _aux, _rec = dec()
     assert seen == ["in", "oproj", "down", "oproj", "last"]
     assert logits.shape == (1, 4)
+
+
+def test_shared_c_tmp_reservation_and_hadamard_scratch_release():
+    """Verify reserve_shared_c_tmp avoids 32 MiB floor reallocation and release_shared_hadamard_scratch frees scratch."""
+    from hyperflare_recipes.components.trellis_linear import (
+        _shared_c_tmp,
+        _shared_hadamard,
+        release_shared_hadamard_scratch,
+        reserve_shared_c_tmp,
+    )
+
+    class _Session:
+        pass
+
+    session = _Session()
+    dev = torch.device("cpu")
+    reserved = reserve_shared_c_tmp(session, dev, 1024)
+    assert reserved.shape == (1024,)
+    reused = _shared_c_tmp(session, dev, 512)
+    assert reused is reserved
+    exact = _shared_c_tmp(session, dev, 1024)
+    assert exact is reserved
+
+    h = _shared_hadamard(session, dev)
+    h.bind_scratch(torch.empty((256,), dtype=torch.float16, device=dev))
+    assert h.scratch is not None
+    release_shared_hadamard_scratch(session, dev)
+    assert h.scratch is None
+
+
+def test_muse_glimmer_scratch_tp1_aliasing_and_optional_trellis_staging():
+    """Verify Scratch omits TrellisStaging when disabled and aliases TP1-only reduction and EXL3 MLP scratch."""
+    from hyperflare_recipes.recipes.muse_glimmer.decoder import Scratch
+
+    raw = _muse_glimmer_base_config(exl3_bits=3.0, num_layers=2)
+    raw["text_config"].update(
+        hidden_size=256,
+        intermediate_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=320,
+    )
+    cfg = ModelConfig.from_dict(raw)
+
+    s_tp1 = Scratch.allocate(
+        cfg,
+        TensorParallelShard(0, 1),
+        tokens=16,
+        samples=2,
+        device=torch.device("cpu"),
+        allocate_trellis_staging=False,
+    )
+    assert s_tp1.trellis is None
+    assert s_tp1.mlp_output is s_tp1.mlp_partial
+    assert s_tp1.attention.output is s_tp1.attention.partial
+    assert s_tp1.mlp_act is s_tp1.mlp_gate
+    assert s_tp1.mlp_gate_up.numel() == 0
+    assert s_tp1.attention.projected.numel() == 0
+
+    s_tp2 = Scratch.allocate(
+        cfg,
+        TensorParallelShard(0, 2),
+        tokens=16,
+        samples=2,
+        device=torch.device("cpu"),
+        allocate_trellis_staging=False,
+    )
+    assert s_tp2.trellis is None
+    assert s_tp2.mlp_output is not s_tp2.mlp_partial
+    assert s_tp2.attention.output is not s_tp2.attention.partial
