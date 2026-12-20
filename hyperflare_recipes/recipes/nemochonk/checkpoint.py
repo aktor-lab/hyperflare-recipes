@@ -37,7 +37,15 @@ class NemoChonkCheckpoint(IndexedCheckpoint):
         return not self.tensors
 
 
-def _resolve_shard_path(root: Path, shard_name: str, extra_roots: tuple[Path, ...]) -> Path | None:
+def _resolve_shard_path(
+    root: Path,
+    shard_name: str,
+    extra_roots: tuple[Path, ...],
+    *,
+    remote=None,
+) -> Path | None:
+    if remote is not None and shard_name in remote.files:
+        return root / shard_name
     direct = root / shard_name
     if direct.is_file():
         return direct
@@ -54,16 +62,19 @@ def inspect_nemochonk_checkpoint(
     include_mtp: bool | None = None,
     mtp_path: str | Path | None = None,
 ) -> NemoChonkCheckpoint:
-    """Inspect real metadata and every locally available shard without initializing CUDA.
+    """Inspect real metadata and every locally available or remote-proxied shard without CUDA.
 
     Supports both base-only snapshots (150,051 tensors) and base+MTP snapshots
     (152,123 tensors, either merged into one directory or overlaid with an
     explicit ``mtp_path`` pointing to the Mia ``model-mtp.safetensors`` file or
     directory). A metadata-only or partial-shard snapshot is valid for planning
     and single-block weight parity; full model loading requires all referenced
-    shards to exist locally.
+    shards to exist locally or via Ignition's active remote checkpoint owner.
     """
+    from ignition.preparation.checkpoint_source import source_for
+
     root = Path(snapshot).expanduser().absolute()
+    remote = source_for(root)
     extra_roots: list[Path] = []
     if mtp_path is not None:
         extra_roots.append(Path(mtp_path).expanduser().absolute())
@@ -121,10 +132,10 @@ def inspect_nemochonk_checkpoint(
     shards = []
     extra_tuple = tuple(extra_roots)
     for shard_name in shard_names:
-        shard_path = _resolve_shard_path(root, shard_name, extra_tuple)
+        shard_path = _resolve_shard_path(root, shard_name, extra_tuple, remote=remote)
         if shard_path is None:
             continue
-        # Store relative-or-absolute shard filename so DirectWeightLoader opens it cleanly.
+        # Store relative-or-absolute shard filename so weight loaders resolve it cleanly.
         try:
             rel_name = str(shard_path.relative_to(root))
         except ValueError:

@@ -206,21 +206,189 @@ class _MaterializedSliceView:
         return self._tensor
 
 
+class _PreadSliceView:
+    """Zero-mmap sliceable view over a safetensors tensor using os.pread and FADV_DONTNEED."""
+
+    def __init__(
+        self,
+        fd: int,
+        base_offset: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        slices: tuple = (),
+    ) -> None:
+        self._fd = fd
+        self._base_offset = int(base_offset)
+        self._raw_shape = shape
+        self.dtype = dtype
+        self._itemsize = torch.empty((), dtype=dtype).element_size()
+        self._slices = slices
+        self.shape = self._sliced_shape(shape, slices)
+
+    @staticmethod
+    def _sliced_shape(shape: tuple[int, ...], slices: tuple) -> tuple[int, ...]:
+        if not slices:
+            return shape
+        out: list[int] = []
+        for idx, dim in enumerate(shape):
+            if idx < len(slices):
+                s = slices[idx]
+                if isinstance(s, slice):
+                    start, stop, step = s.indices(dim)
+                    out.append(len(range(start, stop, step)))
+                elif isinstance(s, int):
+                    continue
+                else:
+                    raise TypeError(f"unsupported slice element {type(s).__name__}")
+            else:
+                out.append(dim)
+        return tuple(out)
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    def __getitem__(self, item):
+        if not isinstance(item, tuple):
+            item = (item,)
+        if self._slices:
+            return _MaterializedSliceView(self.materialize()[item])
+        return _PreadSliceView(self._fd, self._base_offset, self._raw_shape, self.dtype, slices=item)
+
+    def _pread_all(self, offset: int, size: int) -> bytearray:
+        import os
+
+        buf = bytearray(size)
+        mv = memoryview(buf)
+        got = 0
+        while got < size:
+            chunk = os.pread(self._fd, min(size - got, 64 << 20), offset + got)
+            if not chunk:
+                raise EOFError(f"short pread at offset {offset + got} ({got}/{size})")
+            n = len(chunk)
+            mv[got : got + n] = chunk
+            got += n
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED") and size >= (1 << 20):
+            try:
+                os.posix_fadvise(self._fd, offset, size, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        return buf
+
+    def materialize(self) -> torch.Tensor:
+        import math
+
+        total_elems = math.prod(self._raw_shape) if self._raw_shape else 1
+        if not self._slices:
+            raw = self._pread_all(self._base_offset, total_elems * self._itemsize)
+            return torch.frombuffer(raw, dtype=self.dtype, count=total_elems).reshape(self._raw_shape)
+
+        s0 = self._slices[0]
+        if (
+            len(self._raw_shape) >= 1
+            and isinstance(s0, slice)
+            and (s0.step is None or s0.step == 1)
+            and all(isinstance(s, slice) and s == slice(None) for s in self._slices[1:])
+        ):
+            r0, r1, _ = s0.indices(self._raw_shape[0])
+            row_elems = math.prod(self._raw_shape[1:]) if len(self._raw_shape) > 1 else 1
+            row_bytes = row_elems * self._itemsize
+            raw = self._pread_all(self._base_offset + r0 * row_bytes, (r1 - r0) * row_bytes)
+            return torch.frombuffer(raw, dtype=self.dtype, count=(r1 - r0) * row_elems).reshape(
+                (r1 - r0, *self._raw_shape[1:])
+            )
+
+        if len(self._raw_shape) == 2 and len(self._slices) == 2:
+            sr, sc = self._slices
+            if (
+                isinstance(sr, slice) and (sr.step is None or sr.step == 1)
+                and isinstance(sc, slice) and (sc.step is None or sc.step == 1)
+            ):
+                r0, r1, _ = sr.indices(self._raw_shape[0])
+                c0, c1, _ = sc.indices(self._raw_shape[1])
+                ncols = self._raw_shape[1]
+                row_bytes = ncols * self._itemsize
+                col_bytes = (c1 - c0) * self._itemsize
+                nrows = r1 - r0
+                out = bytearray(nrows * col_bytes)
+                mv = memoryview(out)
+                import os
+
+                for idx in range(nrows):
+                    off = self._base_offset + (r0 + idx) * row_bytes + c0 * self._itemsize
+                    got = 0
+                    while got < col_bytes:
+                        chunk = os.pread(self._fd, col_bytes - got, off + got)
+                        if not chunk:
+                            raise EOFError(f"short pread at offset {off + got}")
+                        n = len(chunk)
+                        mv[idx * col_bytes + got : idx * col_bytes + got + n] = chunk
+                        got += n
+                if (
+                    nrows * row_bytes >= (1 << 20)
+                    and hasattr(os, "posix_fadvise")
+                    and hasattr(os, "POSIX_FADV_DONTNEED")
+                ):
+                    try:
+                        os.posix_fadvise(self._fd, self._base_offset + r0 * row_bytes, nrows * row_bytes, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
+                return torch.frombuffer(out, dtype=self.dtype, count=nrows * (c1 - c0)).reshape((nrows, c1 - c0))
+
+        full = self._pread_all(self._base_offset, total_elems * self._itemsize)
+        return torch.frombuffer(full, dtype=self.dtype, count=total_elems).reshape(self._raw_shape)[self._slices].contiguous()
+
+
 class _SafetensorsSliceSession:
-    """Minimal slice-reading session compatible with DirectWeightLoader._copy and flush()."""
+    """Zero-mmap pread slice-reading session compatible with DirectWeightLoader._copy and flush()."""
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
+        self._fds: list[int] = []
         self._handles: list[Any] = []
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc) -> None:
+        import os
+
+        for fd in self._fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._fds.clear()
         self._handles.clear()
 
-    def open_shards(self, shard_paths, selected: set[str]) -> dict[str, _SafetensorsSliceView]:
-        sources: dict[str, _SafetensorsSliceView] = {}
+    def open_shards(
+        self,
+        shard_paths,
+        selected: set[str],
+        *,
+        manifest_tensors: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        import os
+
+        if manifest_tensors is not None:
+            by_shard_name: dict[str, list[tuple[str, Any]]] = {}
+            for name in selected:
+                meta = manifest_tensors[name]
+                by_shard_name.setdefault(Path(meta.shard).name, []).append((name, meta))
+            sources: dict[str, Any] = {}
+            for path in shard_paths:
+                fd = os.open(str(path), os.O_RDONLY)
+                self._fds.append(fd)
+                for name, meta in by_shard_name.get(Path(path).name, ()):
+                    sources[name] = _PreadSliceView(
+                        fd,
+                        meta.offset,
+                        tuple(int(d) for d in meta.shape),
+                        _ST_DTYPE_TO_TORCH[meta.dtype],
+                    )
+            return sources
+
+        sources = {}
         for path in shard_paths:
             handle = safe_open(str(path), framework="pt", device="cpu")
             self._handles.append(handle)
@@ -232,7 +400,7 @@ class _SafetensorsSliceSession:
                     sources[key] = _SafetensorsSliceView(handle, key, shape, dtype)
         return sources
 
-    def __call__(self, destination: torch.Tensor, source: _SafetensorsSliceView | _MaterializedSliceView) -> bool:
+    def __call__(self, destination: torch.Tensor, source: Any) -> bool:
         cpu_tensor = source.materialize()
         destination.copy_(cpu_tensor, non_blocking=False)
         return True
@@ -242,6 +410,153 @@ class _SafetensorsSliceSession:
 
     def finish(self) -> None:
         return None
+
+
+def _create_no_uring_remote_session_cls():
+    import ctypes
+    from contextlib import closing
+    from ignition.preparation.checkpoint_source import row_extent
+    from ignition.preparation.remote_weights import RemoteWeightSession, chunks
+
+    class _CudaMemcpy2D(ctypes.Structure):
+        _fields_ = [
+            ("srcXInBytes", ctypes.c_size_t),
+            ("srcY", ctypes.c_size_t),
+            ("srcMemoryType", ctypes.c_int),
+            ("srcHost", ctypes.c_void_p),
+            ("srcDevice", ctypes.c_uint64),
+            ("srcArray", ctypes.c_void_p),
+            ("srcPitch", ctypes.c_size_t),
+            ("dstXInBytes", ctypes.c_size_t),
+            ("dstY", ctypes.c_size_t),
+            ("dstMemoryType", ctypes.c_int),
+            ("dstHost", ctypes.c_void_p),
+            ("dstDevice", ctypes.c_uint64),
+            ("dstArray", ctypes.c_void_p),
+            ("dstPitch", ctypes.c_size_t),
+            ("WidthInBytes", ctypes.c_size_t),
+            ("Height", ctypes.c_size_t),
+        ]
+
+    _libcuda = ctypes.CDLL("libcuda.so.1")
+    _libcuda.cuMemcpy2DAsync_v2.argtypes = (ctypes.POINTER(_CudaMemcpy2D), ctypes.c_void_p)
+    _libcuda.cuMemcpy2DAsync_v2.restype = ctypes.c_int
+    _libcuda.cuStreamSynchronize.argtypes = (ctypes.c_void_p,)
+    _libcuda.cuStreamSynchronize.restype = ctypes.c_int
+    _CU_MEMORYTYPE_HOST = 1
+    _CU_MEMORYTYPE_DEVICE = 2
+
+    class _NoUringRemoteWeightSession(RemoteWeightSession):
+        """RemoteWeightSession fallback using cuMemcpy2DAsync_v2 when liburing bounce is unavailable."""
+
+        def _execute(self, records):
+            if len(records) % 8:
+                raise ValueError("invalid b12x checkpoint descriptor size")
+
+            def requests():
+                for index in range(0, len(records), 8):
+                    identifier, offset, width, pointer, transform, rows, source_stride, destination_stride = (
+                        records[index : index + 8]
+                    )
+                    if transform not in (0, 1, 2) or rows < 1:
+                        raise ValueError(f"unsupported b12x checkpoint transform: {transform}")
+                    if transform == 2:
+                        yield None, (pointer, width, rows, destination_stride, transform, offset)
+                        continue
+                    if identifier >= len(self.names):
+                        raise ValueError("unknown remote checkpoint source ID")
+                    name = self.names[identifier]
+                    for start, count, batch, stride, target, target_stride in chunks(
+                        offset, width, rows, source_stride, pointer, destination_stride, transform
+                    ):
+                        row_extent(self.source.files[name]["bytes"], start, count, batch, stride)
+                        yield (
+                            (name, start, count, batch, stride),
+                            (target, count, batch, target_stride, transform, 0),
+                        )
+
+            with torch.cuda.device(self.device):
+                stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+                with closing(self._prefetch(requests())) as received:
+                    for (target, count, batch, target_stride, transform, scalar_ptr), content in received:
+                        if count == 0:
+                            continue
+                        keepalive = None
+                        if transform == 2:
+                            buf_addr = ctypes.c_void_p(int(scalar_ptr))
+                            src_pitch = count
+                        elif transform == 1:
+                            keepalive = (
+                                torch.frombuffer(bytearray(content), dtype=torch.bfloat16)
+                                .to(torch.float32)
+                                .contiguous()
+                            )
+                            buf_addr = ctypes.c_void_p(keepalive.data_ptr())
+                            count = count * 2
+                            src_pitch = count
+                        else:
+                            if isinstance(content, bytearray):
+                                raw_ba = content
+                            else:
+                                raw_ba = bytearray(content)
+                            keepalive = (ctypes.c_char * len(raw_ba)).from_buffer(raw_ba)
+                            buf_addr = ctypes.c_void_p(ctypes.addressof(keepalive))
+                            src_pitch = count
+                        desc = _CudaMemcpy2D(
+                            srcXInBytes=0,
+                            srcY=0,
+                            srcMemoryType=_CU_MEMORYTYPE_HOST,
+                            srcHost=buf_addr,
+                            srcDevice=0,
+                            srcArray=None,
+                            srcPitch=src_pitch,
+                            dstXInBytes=0,
+                            dstY=0,
+                            dstMemoryType=_CU_MEMORYTYPE_DEVICE,
+                            dstHost=None,
+                            dstDevice=int(target),
+                            dstArray=None,
+                            dstPitch=int(target_stride) if batch > 1 else count,
+                            WidthInBytes=count,
+                            Height=int(batch),
+                        )
+                        rc = _libcuda.cuMemcpy2DAsync_v2(ctypes.byref(desc), stream)
+                        if rc != 0:
+                            raise RuntimeError(f"cuMemcpy2DAsync_v2 failed with CUDA driver error {rc}")
+                        rc = _libcuda.cuStreamSynchronize(stream)
+                        if rc != 0:
+                            raise RuntimeError(f"cuStreamSynchronize failed with CUDA driver error {rc}")
+                        del keepalive
+
+    return _NoUringRemoteWeightSession
+
+
+class _CombinedWeightSession:
+    """Dispatches weight copies between a RemoteWeightSession and a local sidecar session."""
+
+    def __init__(self, remote_session: Any, local_session: _SafetensorsSliceSession) -> None:
+        self._remote = remote_session
+        self._local = local_session
+
+    @property
+    def payload_bytes(self) -> int:
+        return int(getattr(self._remote, "payload_bytes", 0))
+
+    def stats(self) -> dict[str, Any]:
+        return dict(self._remote.stats())
+
+    def __call__(self, destination: torch.Tensor, source: Any) -> bool:
+        if isinstance(source, (_SafetensorsSliceView, _PreadSliceView, _MaterializedSliceView)):
+            return self._local(destination, source)
+        return self._remote(destination, source)
+
+    def flush(self) -> None:
+        self._remote.flush()
+        self._local.flush()
+
+    def finish(self) -> None:
+        self._remote.finish()
+        self._local.finish()
 
 
 class NemoChonkWeightLoader(DirectWeightLoader):
@@ -290,6 +605,10 @@ class NemoChonkWeightLoader(DirectWeightLoader):
             return False
 
     def __enter__(self):
+        import sys
+        from dataclasses import replace as _dc_replace
+        from ignition.preparation.checkpoint_source import source_for
+
         if self._stack is not None:
             raise RuntimeError("weight loader context is already open")
         device = torch.device(self.device)
@@ -298,14 +617,102 @@ class NemoChonkWeightLoader(DirectWeightLoader):
         self.device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
         selected = self._selected_names()
         shards = {self.manifest.tensors[name].shard for name in selected}
+
+        remote = source_for(self.manifest.snapshot)
+        if remote is not None:
+            local_shards = {
+                s for s in shards if Path(s).is_absolute() or s.startswith("..") or s not in remote.files
+            }
+            use_direct = self._can_use_direct_session(set())
+            if not local_shards and use_direct:
+                return super().__enter__()
+            from ignition.preparation.remote_weights import RemoteWeightSession
+
+            remote_session_cls = RemoteWeightSession if use_direct else _create_no_uring_remote_session_cls()
+            remote_shards = shards - local_shards
+            remote_selected = {n for n in selected if self.manifest.tensors[n].shard in remote_shards}
+            local_selected = selected - remote_selected
+            remote_manifest = _dc_replace(
+                self.manifest,
+                shards=tuple(s for s in self.manifest.shards if s.path in remote_shards),
+            )
+            stack = ExitStack()
+            try:
+                if self.progress is not None:
+                    self._load_stats = stack.enter_context(self._loading_display())
+                stack.callback(torch.set_num_threads, torch.get_num_threads())
+                torch.set_num_threads(1)
+                remote_session = stack.enter_context(
+                    remote_session_cls(remote, remote_manifest, device=self.device.index)
+                )
+                local_session = (
+                    stack.enter_context(_SafetensorsSliceSession(self.device))
+                    if local_selected
+                    else None
+                )
+                if self._display is not None:
+                    self._display.source(len(remote_shards))
+
+                def remote_paths():
+                    for shard in sorted(remote_shards):
+                        if self._display is not None:
+                            self._display.file(shard)
+                        yield self.manifest.snapshot / shard
+                        if self._display is not None:
+                            self._display.advance(remote_session.payload_bytes)
+
+                with torch.inference_mode(False):
+                    sources = dict(
+                        remote_session.weights(
+                            remote_paths(),
+                            index_path=self.manifest.index_path,
+                            skip=lambda name: name not in remote_selected,
+                            needs_values=lambda entry: False,
+                        )
+                    )
+                if local_session is not None:
+                    local_paths = [
+                        Path(shard) if Path(shard).is_absolute() else (self.manifest.snapshot / shard)
+                        for shard in sorted(local_shards)
+                    ]
+                    sources.update(
+                        local_session.open_shards(
+                            local_paths, local_selected, manifest_tensors=self.manifest.tensors
+                        )
+                    )
+                if sources.keys() != selected:
+                    missing = sorted(selected - sources.keys())[:5]
+                    raise ValueError(f"hybrid remote/sidecar loader missing expected tensors: {missing}")
+                self._sources = sources
+                self._session = (
+                    remote_session
+                    if local_session is None
+                    else _CombinedWeightSession(remote_session, local_session)
+                )
+                if self._display is not None:
+                    self._display.phase("execute")
+                self._stack = stack
+                return self
+            except BaseException:
+                stack.__exit__(*sys.exc_info())
+                self._sources = {}
+                self._session = None
+                self._display = self._load_stats = None
+                raise
+
         if self._can_use_direct_session(shards):
             return super().__enter__()
 
         stack = ExitStack()
         try:
             self._session = stack.enter_context(_SafetensorsSliceSession(self.device))
-            shard_paths = [self.manifest.snapshot / shard for shard in sorted(shards)]
-            self._sources = self._session.open_shards(shard_paths, selected)
+            shard_paths = [
+                Path(shard) if Path(shard).is_absolute() else (self.manifest.snapshot / shard)
+                for shard in sorted(shards)
+            ]
+            self._sources = self._session.open_shards(
+                shard_paths, selected, manifest_tensors=self.manifest.tensors
+            )
             if self._sources.keys() != selected:
                 missing = sorted(selected - self._sources.keys())[:5]
                 raise ValueError(f"safetensors slice loader missing expected tensors: {missing}")
@@ -1087,10 +1494,40 @@ def load_nemochonk_weights(
         dense_mxfp8=dense_mxfp8,
         progress=progress,
     ) as loader:
+        import gc
+        import sys
+        import time
+
+        t0 = time.monotonic()
+
+        def _log_stage(label: str) -> None:
+            free_b, total_b = torch.cuda.mem_get_info(device)
+            alloc_b = allocated_tensor_bytes(device)
+            print(
+                f"[nemochonk-load] rank {shard.rank}: {label} "
+                f"t={time.monotonic() - t0:.1f}s alloc={alloc_b / (1 << 30):.2f}GiB "
+                f"free={free_b / (1 << 30):.2f}GiB/{total_b / (1 << 30):.2f}GiB",
+                file=sys.stderr,
+                flush=True,
+            )
+
         embedding = loader.load_embeddings()
         readout_logit, norm = loader.load_readout()
         lm_head = loader.load_lm_head()
-        blocks = tuple(loader.load_block(block.block_idx) for block in manifest.config.blocks)
+        gc.collect()
+        torch.cuda.empty_cache()
+        _log_stage("lm_head")
+
+        loaded_blocks = []
+        total_blocks = len(manifest.config.blocks)
+        for i, block in enumerate(manifest.config.blocks):
+            loaded_blocks.append(loader.load_block(block.block_idx))
+            if (i + 1) % 8 == 0 or (i + 1) == total_blocks:
+                gc.collect()
+                torch.cuda.empty_cache()
+                _log_stage(f"block {i + 1}/{total_blocks}")
+        blocks = tuple(loaded_blocks)
+
         mtp = (
             loader.load_mtp(
                 0,
@@ -1100,6 +1537,9 @@ def load_nemochonk_weights(
             if load_mtp
             else None
         )
+        gc.collect()
+        torch.cuda.empty_cache()
+        _log_stage("mtp_done")
     return Mistral5Weights(
         config=manifest.config,
         shard=shard,
