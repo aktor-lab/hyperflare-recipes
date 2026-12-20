@@ -4,6 +4,7 @@
 """Prepared b12x paged GQA over caller-selected logical token positions."""
 
 from dataclasses import dataclass, replace
+import inspect
 
 import torch
 from b12x.attention import paged
@@ -11,6 +12,10 @@ from b12x.attention.qsa import (
     compile_sparse_paged_gqa,
     launch_sparse_paged_gqa,
     split_row_limit,
+)
+
+_LAUNCH_SUPPORTS_SELECTED_FORWARD_FP8 = (
+    "selected_forward_fp8" in inspect.signature(launch_sparse_paged_gqa).parameters
 )
 from b12x.preparation import (
     CompileJob,
@@ -135,12 +140,18 @@ def _run(query, key, value, pages, requests, positions, selected, output, output
         lse = values[size:size + rows * splits * heads].view(rows, splits, heads)
     k_descale = None if key_scales is not None else descale
     v_descale = None if value_scales is not None else descale
+    launch_kwargs = (
+        {"selected_forward_fp8": selected_forward_fp8}
+        if _LAUNCH_SUPPORTS_SELECTED_FORWARD_FP8
+        else {}
+    )
     launch_sparse_paged_gqa(query=query, key_cache=key, value_cache=value, block_table=pages,
         request_ids=requests, query_positions=positions, selected_positions=selected, output=output,
         partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
-        splits=splits, direct_kv_warps=warps, selected_forward_fp8=selected_forward_fp8,
+        splits=splits, direct_kv_warps=warps,
         output_gate=output_gate, k_descale=k_descale, v_descale=v_descale,
-        key_scales=key_scales, value_scales=value_scales, _prepared=state.programs)
+        key_scales=key_scales, value_scales=value_scales, _prepared=state.programs,
+        **launch_kwargs)
 
 
 @torch.library.custom_op("flare::selected_gqa", mutates_args=("output", "scratch"))

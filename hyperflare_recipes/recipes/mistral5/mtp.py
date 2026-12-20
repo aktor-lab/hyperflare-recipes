@@ -1421,15 +1421,16 @@ class _MTPLane(_MTPCacheWriteLane):
             workspace=workspace,
             activation_mode=activation_mode,
         )
+        self._routed_source = self.shortcut_in if mtp_cfg.shortcut_moe else self.normed
         self.router_proj = UnquantizedProjection(
-            self.shortcut_in,
+            self._routed_source,
             weights.ffn.gate,
             self.router_logits,
             session=session,
             name=f"{name}.router_gate",
         )
         self.down_proj = UnquantizedProjection(
-            self.shortcut_in,
+            self._routed_source,
             weights.ffn.routed_expert_down_proj,
             self.latent_in,
             session=session,
@@ -1747,21 +1748,22 @@ class _MTPLane(_MTPCacheWriteLane):
         assert self.weights.attention.indexer is not None
         assert isinstance(self.weights.ffn, LatentMoEWeights)
 
-        # Compute shortcut_in BEFORE attention updates self.residual.
-        assert self.weights.ffn.shortcut_norm is not None
-        launch_triton(
-            _rms_norm_kernel,
-            self._rms_dim_prog,
-            (
-                self.residual,
-                self.weights.ffn.shortcut_norm,
-                self.shortcut_in,
-                self.residual.stride(0),
-                self.shortcut_in.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._rms_dim_opts,
-        )
+        # Compute shortcut_in BEFORE attention updates self.residual when shortcut_moe is enabled.
+        if self.mtp_cfg.shortcut_moe:
+            assert self.weights.ffn.shortcut_norm is not None
+            launch_triton(
+                _rms_norm_kernel,
+                self._rms_dim_prog,
+                (
+                    self.residual,
+                    self.weights.ffn.shortcut_norm,
+                    self.shortcut_in,
+                    self.residual.stride(0),
+                    self.shortcut_in.stride(0),
+                ),
+                (self.rows, 1, 1),
+                **self._rms_dim_opts,
+            )
 
         # DSA query preparation and FP8 top-2048 selection.
         launch_triton(
@@ -1840,8 +1842,8 @@ class _MTPLane(_MTPCacheWriteLane):
             **self._res_add_rms_opts,
         )
 
-        # Shortcut Latent MoE (routed MXFP4 experts + MXFP8 shared expert).
-        self.router_proj(self.shortcut_in)
+        # Latent MoE (routed MXFP4 experts + shared expert).
+        self.router_proj(self._routed_source)
         launch_triton(
             _sigmoid_bias_topk_kernel,
             self._router_prog,
@@ -1856,7 +1858,7 @@ class _MTPLane(_MTPCacheWriteLane):
             (self.rows, 1, 1),
             **self._router_opts,
         )
-        self.down_proj(self.shortcut_in)
+        self.down_proj(self._routed_source)
         self.routed_experts(self.latent_in, self.topk_ids, self.topk_weights)
         self._reduce(self.local_routed_latent, self.routed_latent)
         launch_triton(
@@ -1951,8 +1953,8 @@ class PreparedMistral5MTP:
         mtp_cfg = config.mtp
         if mtp_cfg.n_layers != 1:
             raise ValueError(f"PreparedMistral5MTP requires n_layers=1, got {mtp_cfg.n_layers}")
-        if not mtp_cfg.is_moe or not mtp_cfg.shortcut_moe:
-            raise ValueError("PreparedMistral5MTP requires shortcut Latent MoE (is_moe=True, shortcut_moe=True)")
+        if not mtp_cfg.is_moe:
+            raise ValueError("PreparedMistral5MTP requires Latent MoE (is_moe=True)")
         dsa_cfg = mtp_cfg.dsa if mtp_cfg.dsa is not None else config.dsa
         if dsa_cfg.fp8_kv_cache:
             raise ValueError("PreparedMistral5MTP requires fp8_kv_cache=False (BF16 KV cache)")
