@@ -13,8 +13,8 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.muse_glimmer_kernels import (
     is_muse_glimmer_kernels_supported,
-    op_exl3_kv_pair_k4_2stage_into,
-    op_exl3_kv_pair_k4_bf16_into,
+    op_exl3_kv_pair_2stage_into,
+    op_exl3_kv_pair_bf16_into,
     op_exl3_sigmoid_gate_pre_had128,
     op_muse_head_norm_rope_qk,
 )
@@ -81,7 +81,7 @@ class AttentionScratch:
             requests * ((max(window, 0) + max_draft_tokens + PAGE_TOKENS - 1) // PAGE_TOKENS),
         )
         return cls(
-            projected=zeros(tokens, q_width + kv_width + v_width + g_width),
+            projected=zeros(0, 0) if config.is_exl3 else zeros(tokens, q_width + kv_width + v_width + g_width),
             q_proj=zeros(tokens, q_width),
             k_proj=zeros(tokens, kv_width),
             v_proj=zeros(tokens, v_width),
@@ -100,7 +100,9 @@ class AttentionScratch:
     def rows(self, tokens: int) -> AttentionScratch:
         return type(self)(
             *(
-                getattr(self, name) if name.startswith("window_") else getattr(self, name)[:tokens]
+                getattr(self, name)
+                if name.startswith("window_") or getattr(self, name).shape[0] == 0
+                else getattr(self, name)[:tokens]
                 for name in self.__dataclass_fields__
             )
         )
@@ -220,33 +222,44 @@ class PreparedAttention(torch.nn.Module):
         )
         self._use_fused_kv_pair = False
         self._kv_dims = None
+        self._kv_half_bits = 8
         self._kv_weights = None
 
-        def _is_k4_mul1(w) -> bool:
+        def _mul1_half_bits(w) -> int | None:
             if not (hasattr(w, "trellis") and hasattr(w, "trellis_codebook")):
-                return False
+                return None
             if str(w.trellis_codebook).lower() != "mul1":
-                return False
+                return None
             k_in = int(w.in_features)
             n_out = int(w.out_features)
             if k_in <= 0 or n_out <= 0 or (k_in % 16) != 0 or (n_out % 128) != 0:
-                return False
+                return None
             t = w.trellis
-            return t.is_contiguous() and (t.numel() * t.element_size()) == ((k_in // 16) * (n_out // 16) * 64 * 2)
+            if not t.is_contiguous():
+                return None
+            tiles = (k_in // 16) * (n_out // 16)
+            nbytes = t.numel() * t.element_size()
+            if nbytes % (tiles * 16) != 0:
+                return None
+            hb = nbytes // (tiles * 16)
+            return hb if hb in (6, 7, 8, 10, 12) else None
 
-        # Atomic-free 2-stage fused K+V EXL3 4.0 bpw projection (SM120 only: cuts narrow N=256
-        # b12x launches on 82/188-SM GPUs by 3.08x; SM121 stays on autotuned b12x).
+        k_hb = _mul1_half_bits(weights.k_proj) if self.projection is None else None
+        v_hb = _mul1_half_bits(weights.v_proj) if self.projection is None else None
+        # Atomic-free 2-stage fused K+V EXL3 MUL1 projection (3.0-6.0 bpw, SM120 only:
+        # cuts narrow N=256 b12x launches on 82/188-SM GPUs by ~2.5-3.1x; SM121 stays on b12x).
         if (
             self.projection is None
             and mode in ("decode", "verify")
             and source.device.type == "cuda"
             and torch.cuda.get_device_capability(source.device) == (12, 0)
-            and _is_k4_mul1(weights.k_proj)
-            and _is_k4_mul1(weights.v_proj)
+            and k_hb is not None
+            and k_hb == v_hb
             and int(weights.k_proj.out_features) == int(weights.v_proj.out_features)
             and int(source.shape[0]) <= 128
         ):
             self._kv_dims = (int(weights.k_proj.in_features), int(weights.k_proj.out_features))
+            self._kv_half_bits = int(k_hb)
             self._kv_weights = (
                 weights.k_proj.suh,
                 weights.v_proj.suh,
@@ -524,7 +537,7 @@ class PreparedAttention(torch.nn.Module):
                 )
                 k = torch.empty((tokens, n_kv), dtype=flat.dtype, device=flat.device)
                 v = torch.empty((tokens, n_kv), dtype=flat.dtype, device=flat.device)
-                op_exl3_kv_pair_k4_bf16_into(
+                op_exl3_kv_pair_bf16_into(
                     flat,
                     k_suh,
                     v_suh,
@@ -537,6 +550,7 @@ class PreparedAttention(torch.nn.Module):
                     c_tmp,
                     k,
                     v,
+                    half_bits=self._kv_half_bits,
                     split_k=sk,
                 )
             else:
@@ -572,7 +586,7 @@ class PreparedAttention(torch.nn.Module):
             )
             k = torch.empty((tokens, n_kv), dtype=q.dtype, device=q_in.device)
             v = torch.empty((tokens, n_kv), dtype=q.dtype, device=q_in.device)
-            op_exl3_kv_pair_k4_2stage_into(
+            op_exl3_kv_pair_2stage_into(
                 k_in,
                 v_in,
                 k_t,
@@ -582,6 +596,7 @@ class PreparedAttention(torch.nn.Module):
                 c_tmp,
                 k,
                 v,
+                half_bits=self._kv_half_bits,
                 split_k=sk,
             )
         else:

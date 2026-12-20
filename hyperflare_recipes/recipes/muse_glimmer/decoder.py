@@ -85,7 +85,11 @@ class Scratch:
             buffers=attention_cursor,
         )
         feedforward_cursor = buffers.fork()
-        mlp_gate_up = feedforward_cursor.zeros((tokens, 2 * local_inter), torch.bfloat16)
+        mlp_gate_up = (
+            feedforward_cursor.zeros((0, 0), torch.bfloat16)
+            if config.is_exl3
+            else feedforward_cursor.zeros((tokens, 2 * local_inter), torch.bfloat16)
+        )
         mlp_gate = feedforward_cursor.zeros((tokens, local_inter), torch.bfloat16)
         mlp_up = feedforward_cursor.zeros((tokens, local_inter), torch.bfloat16)
         mlp_act = feedforward_cursor.zeros((tokens, local_inter), torch.bfloat16)
@@ -129,7 +133,7 @@ class Scratch:
             local_embedding=self.local_embedding[:tokens],
             normalized=self.normalized[:tokens],
             attention=self.attention.rows(tokens),
-            mlp_gate_up=self.mlp_gate_up[:tokens],
+            mlp_gate_up=self.mlp_gate_up[:tokens] if self.mlp_gate_up.shape[0] else self.mlp_gate_up,
             mlp_gate=self.mlp_gate[:tokens],
             mlp_up=self.mlp_up[:tokens],
             mlp_act=self.mlp_act[:tokens],

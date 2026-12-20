@@ -507,3 +507,220 @@ extern "C" int launch_exl3_kv_pair_k4_2stage_had128(
         M, N, split_k);
     return cudaPeekAtLastError() == cudaSuccess ? 0 : 4;
 }
+
+__device__ __forceinline__ uint4 mgkv_ld_cs_u4(const uint4* ptr) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+}
+
+template <int HALF_BITS, int J>
+__device__ __forceinline__ uint32_t mgkv_read_state(
+    const uint32_t* __restrict__ sm_warp, int lane)
+{
+    constexpr int WIDTH_U32 = 4 * HALF_BITS;
+    const int idx = lane * 8 + J;
+    int end_bit;
+    if constexpr ((HALF_BITS & 1) == 1) {
+        constexpr int ka = HALF_BITS / 2;
+        const int pair = idx >> 1;
+        end_bit = ((idx & 1) == 0 ? (pair * HALF_BITS + ka) : ((pair + 1) * HALF_BITS))
+                  + 128 * HALF_BITS;
+    } else {
+        constexpr int bits = HALF_BITS / 2;
+        end_bit = (idx + 257) * bits;
+    }
+    const int start_bit = end_bit - 16;
+    const int lw_raw = (end_bit - 1) >> 5;
+    const int fw_raw = start_bit >> 5;
+    const int fw = (fw_raw >= WIDTH_U32) ? (fw_raw - WIDTH_U32) : fw_raw;
+    const int lw = (lw_raw >= WIDTH_U32) ? (lw_raw - WIDTH_U32) : lw_raw;
+    const int sh = (lw_raw << 5) + 32 - end_bit;
+    return __funnelshift_r(sm_warp[lw], sm_warp[fw], sh);
+}
+
+// Generic EXL3 MUL1 (3.0 / 3.5 / 5.0 / 6.0 bpw) atomic-free 2-stage fused K+V
+// stage 1. Shares exl3_kv_pair_k4_reduce_had128 for stage 2 reduction + Had128.
+template <int HALF_BITS>
+__device__ __forceinline__ void exl3_kv_pair_hb_stage1_impl(
+    const half* __restrict__ x_rot_k,
+    const half* __restrict__ x_rot_v,
+    const uint16_t* __restrict__ k_trellis,
+    const uint16_t* __restrict__ v_trellis,
+    float* __restrict__ c_tmp,
+    int M, int K, int N, int split_k)
+{
+    constexpr int WIDTH_U32 = 4 * HALF_BITS;
+    constexpr int V4_WORDS = WIDTH_U32 / 4;
+    const int sp = blockIdx.x;
+    const int group_id = blockIdx.y;
+    const int m_blk = blockIdx.z;
+    const int m_base = m_blk << 4;
+    const int n_groups = N >> 7;
+    if (m_base >= M || group_id >= (n_groups << 1) || sp >= split_k) return;
+
+    const bool is_v = (group_id >= n_groups);
+    const int n_blk = is_v ? (group_id - n_groups) : group_id;
+    const uint16_t* trellis = is_v ? v_trellis : k_trellis;
+
+    const int eff_m = min(16, M - m_base);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int r = lane & 3;
+    const int n_tile = (n_blk << 3) + warp;
+    const int k_tiles = K >> 4;
+    const int n_tiles = N >> 4;
+
+    const int kt_per = (k_tiles + split_k - 1) / split_k;
+    const int kt_begin = sp * kt_per;
+    const int kt_end = min(k_tiles, kt_begin + kt_per);
+
+    __shared__ uint32_t sm_t[8][WIDTH_U32];
+    uint32_t* sm_w = sm_t[warp];
+
+    const half* x_base = (is_v ? x_rot_v : x_rot_k) + static_cast<size_t>(m_base) * K;
+    const uint32_t* t_base = reinterpret_cast<const uint32_t*>(trellis);
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * WIDTH_U32;
+    const uint32_t* tile_ptr = t_base + static_cast<size_t>(n_tile) * WIDTH_U32;
+
+    float d_lo[4] = {0.f, 0.f, 0.f, 0.f};
+    float d_hi[4] = {0.f, 0.f, 0.f, 0.f};
+    float sx0 = 0.f, sx1 = 0.f;
+
+    for (int kt = kt_begin; kt < kt_end; ++kt) {
+        const uint32_t* p = tile_ptr + static_cast<size_t>(kt) * kt_stride;
+        if (lane < V4_WORDS) {
+            reinterpret_cast<uint4*>(sm_w)[lane] = mgkv_ld_cs_u4(reinterpret_cast<const uint4*>(p) + lane);
+        }
+        __syncwarp();
+        uint32_t a[4];
+        mgkv_load_a_f16(a, sx0, sx1, x_base, eff_m, K, kt << 4, g, r);
+
+        const uint32_t b_lo[2] = {
+            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 0>(sm_w, lane)),
+                         mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 1>(sm_w, lane))),
+            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 2>(sm_w, lane)),
+                         mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 3>(sm_w, lane))),
+        };
+        const uint32_t b_hi[2] = {
+            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 4>(sm_w, lane)),
+                         mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 5>(sm_w, lane))),
+            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 6>(sm_w, lane)),
+                         mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 7>(sm_w, lane))),
+        };
+        mgkv_mma_m16n8k16_f16(d_lo, a, b_lo, d_lo);
+        mgkv_mma_m16n8k16_f16(d_hi, a, b_hi, d_hi);
+        __syncwarp();
+    }
+
+    sx0 += __shfl_xor_sync(0xffffffffu, sx0, 1);
+    sx0 += __shfl_xor_sync(0xffffffffu, sx0, 2);
+    sx1 += __shfl_xor_sync(0xffffffffu, sx1, 1);
+    sx1 += __shfl_xor_sync(0xffffffffu, sx1, 2);
+
+    constexpr float kInv = 0.00676727294921875f;
+    constexpr float kBiasCentered = 510.0f * kInv - 3.453125f;
+    const float b0 = sx0 * kBiasCentered;
+    const float b1 = sx1 * kBiasCentered;
+
+    const size_t total_groups = static_cast<size_t>(n_groups << 1);
+    const size_t grp_idx = static_cast<size_t>(m_blk) * total_groups + group_id;
+    float* slot_base = c_tmp + (grp_idx * split_k + sp) * (16 * 128);
+    const int col_lo = (warp << 4) + (r << 1);
+    const int col_hi = col_lo + 8;
+
+    if (g < eff_m) {
+        slot_base[g * 128 + col_lo + 0] = d_lo[0] * kInv + b0;
+        slot_base[g * 128 + col_lo + 1] = d_lo[1] * kInv + b0;
+        slot_base[g * 128 + col_hi + 0] = d_hi[0] * kInv + b0;
+        slot_base[g * 128 + col_hi + 1] = d_hi[1] * kInv + b0;
+    }
+    if (g + 8 < eff_m) {
+        slot_base[(g + 8) * 128 + col_lo + 0] = d_lo[2] * kInv + b1;
+        slot_base[(g + 8) * 128 + col_lo + 1] = d_lo[3] * kInv + b1;
+        slot_base[(g + 8) * 128 + col_hi + 0] = d_hi[2] * kInv + b1;
+        slot_base[(g + 8) * 128 + col_hi + 1] = d_hi[3] * kInv + b1;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 3)
+void exl3_kv_pair_k3_stage1(
+    const half* __restrict__ x_rot_k, const half* __restrict__ x_rot_v,
+    const uint16_t* __restrict__ k_trellis, const uint16_t* __restrict__ v_trellis,
+    float* __restrict__ c_tmp, int M, int K, int N, int split_k)
+{
+    exl3_kv_pair_hb_stage1_impl<6>(x_rot_k, x_rot_v, k_trellis, v_trellis, c_tmp, M, K, N, split_k);
+}
+
+extern "C" __global__ __launch_bounds__(256, 3)
+void exl3_kv_pair_k3p5_stage1(
+    const half* __restrict__ x_rot_k, const half* __restrict__ x_rot_v,
+    const uint16_t* __restrict__ k_trellis, const uint16_t* __restrict__ v_trellis,
+    float* __restrict__ c_tmp, int M, int K, int N, int split_k)
+{
+    exl3_kv_pair_hb_stage1_impl<7>(x_rot_k, x_rot_v, k_trellis, v_trellis, c_tmp, M, K, N, split_k);
+}
+
+extern "C" __global__ __launch_bounds__(256, 3)
+void exl3_kv_pair_k5_stage1(
+    const half* __restrict__ x_rot_k, const half* __restrict__ x_rot_v,
+    const uint16_t* __restrict__ k_trellis, const uint16_t* __restrict__ v_trellis,
+    float* __restrict__ c_tmp, int M, int K, int N, int split_k)
+{
+    exl3_kv_pair_hb_stage1_impl<10>(x_rot_k, x_rot_v, k_trellis, v_trellis, c_tmp, M, K, N, split_k);
+}
+
+extern "C" __global__ __launch_bounds__(256, 3)
+void exl3_kv_pair_k6_stage1(
+    const half* __restrict__ x_rot_k, const half* __restrict__ x_rot_v,
+    const uint16_t* __restrict__ k_trellis, const uint16_t* __restrict__ v_trellis,
+    float* __restrict__ c_tmp, int M, int K, int N, int split_k)
+{
+    exl3_kv_pair_hb_stage1_impl<12>(x_rot_k, x_rot_v, k_trellis, v_trellis, c_tmp, M, K, N, split_k);
+}
+
+extern "C" int launch_exl3_kv_pair_2stage_had128(
+    const void* x_rot_k,
+    const void* x_rot_v,
+    const void* k_trellis,
+    const void* v_trellis,
+    const void* k_svh,
+    const void* v_svh,
+    void* c_tmp,
+    void* k_out,
+    void* v_out,
+    int M, int K, int N, int half_bits, int split_k,
+    void* stream)
+{
+    if (!x_rot_k || !x_rot_v || !k_trellis || !v_trellis || !k_svh || !v_svh || !c_tmp || !k_out || !v_out) return 1;
+    if (M <= 0 || K <= 0 || N <= 0 || (K & 15) != 0 || (N & 127) != 0) return 2;
+    if (split_k <= 0 || split_k > (K >> 4)) return 3;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int n_groups = N >> 7;
+    const int m_blks = (M + 15) >> 4;
+    const dim3 g1(split_k, n_groups << 1, m_blks);
+    const half* xk = reinterpret_cast<const half*>(x_rot_k);
+    const half* xv = reinterpret_cast<const half*>(x_rot_v);
+    const uint16_t* kt = reinterpret_cast<const uint16_t*>(k_trellis);
+    const uint16_t* vt = reinterpret_cast<const uint16_t*>(v_trellis);
+    float* tmp = reinterpret_cast<float*>(c_tmp);
+    switch (half_bits) {
+        case 6:  exl3_kv_pair_k3_stage1<<<g1, 256, 0, st>>>(xk, xv, kt, vt, tmp, M, K, N, split_k); break;
+        case 7:  exl3_kv_pair_k3p5_stage1<<<g1, 256, 0, st>>>(xk, xv, kt, vt, tmp, M, K, N, split_k); break;
+        case 8:  exl3_kv_pair_k4_stage1<<<g1, 256, 0, st>>>(xk, xv, kt, vt, tmp, M, K, N, split_k); break;
+        case 10: exl3_kv_pair_k5_stage1<<<g1, 256, 0, st>>>(xk, xv, kt, vt, tmp, M, K, N, split_k); break;
+        case 12: exl3_kv_pair_k6_stage1<<<g1, 256, 0, st>>>(xk, xv, kt, vt, tmp, M, K, N, split_k); break;
+        default: return 5;
+    }
+    exl3_kv_pair_k4_reduce_had128<<<dim3(n_groups << 1, m_blks), 256, 0, st>>>(
+        tmp,
+        reinterpret_cast<const half*>(k_svh),
+        reinterpret_cast<const half*>(v_svh),
+        reinterpret_cast<__nv_bfloat16*>(k_out),
+        reinterpret_cast<__nv_bfloat16*>(v_out),
+        M, N, split_k);
+    return cudaPeekAtLastError() == cudaSuccess ? 0 : 4;
+}

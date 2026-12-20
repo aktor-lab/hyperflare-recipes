@@ -422,6 +422,25 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,   # stream
     ]
     lib.launch_exl3_kv_pair_k4_2stage_had128.restype = ctypes.c_int
+
+    lib.launch_exl3_kv_pair_2stage_had128.argtypes = [
+        ctypes.c_void_p,   # x_rot_k
+        ctypes.c_void_p,   # x_rot_v
+        ctypes.c_void_p,   # k_trellis
+        ctypes.c_void_p,   # v_trellis
+        ctypes.c_void_p,   # k_svh
+        ctypes.c_void_p,   # v_svh
+        ctypes.c_void_p,   # c_tmp
+        ctypes.c_void_p,   # k_out
+        ctypes.c_void_p,   # v_out
+        ctypes.c_int,      # M
+        ctypes.c_int,      # K
+        ctypes.c_int,      # N
+        ctypes.c_int,      # half_bits
+        ctypes.c_int,      # split_k
+        ctypes.c_void_p,   # stream
+    ]
+    lib.launch_exl3_kv_pair_2stage_had128.restype = ctypes.c_int
     return lib
 
 
@@ -1728,21 +1747,94 @@ def op_muse_head_norm_rope_qk(
     )
 
 
-def _validate_k4_trellis_pair(
-    k_trellis: torch.Tensor, v_trellis: torch.Tensor, k: int, n: int
+def _validate_trellis_pair(
+    k_trellis: torch.Tensor, v_trellis: torch.Tensor, k: int, n: int, *, half_bits: int = 8
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    expected_bytes = (k // 16) * (n // 16) * 64 * 2
+    if half_bits not in _EXL3_HALF_BITS:
+        raise ValueError(f"half_bits must be one of {_EXL3_HALF_BITS}, got {half_bits}")
+    tile_i16 = 8 * half_bits
+    expected_bytes = (k // 16) * (n // 16) * tile_i16 * 2
     out: list[torch.Tensor] = []
     for name, t in (("k_trellis", k_trellis), ("v_trellis", v_trellis)):
         if t.dtype not in (torch.int16, torch.uint16, torch.int32) or not t.is_contiguous():
             raise ValueError(f"{name} must be contiguous int16/uint16/int32")
         if t.numel() * t.element_size() != expected_bytes:
-            raise ValueError(f"{name}: expected {expected_bytes} bytes for 4.0 bpw (K={k}, N={n})")
-        reshaped = t.view(torch.int16).view(k // 16, n // 16, 64) if t.ndim == 1 else t
-        if tuple(reshaped.shape) != (k // 16, n // 16, 64):
-            raise ValueError(f"{name}: expected shape ({k // 16}, {n // 16}, 64), got {tuple(reshaped.shape)}")
+            raise ValueError(
+                f"{name}: expected {expected_bytes} bytes for half_bits={half_bits} (K={k}, N={n})"
+            )
+        reshaped = t.view(torch.int16).view(k // 16, n // 16, tile_i16) if t.ndim == 1 else t
+        if tuple(reshaped.shape) != (k // 16, n // 16, tile_i16):
+            raise ValueError(
+                f"{name}: expected shape ({k // 16}, {n // 16}, {tile_i16}), got {tuple(reshaped.shape)}"
+            )
         out.append(reshaped)
     return out[0], out[1]
+
+
+def _validate_k4_trellis_pair(
+    k_trellis: torch.Tensor, v_trellis: torch.Tensor, k: int, n: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _validate_trellis_pair(k_trellis, v_trellis, k, n, half_bits=8)
+
+
+def fused_exl3_kv_pair_2stage(
+    x_rot_k: torch.Tensor,
+    x_rot_v: torch.Tensor,
+    k_trellis: torch.Tensor,
+    v_trellis: torch.Tensor,
+    k_svh: torch.Tensor,
+    v_svh: torch.Tensor,
+    c_tmp: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    *,
+    half_bits: int = 8,
+    split_k: int = 32,
+    kernel_cache: Path | str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run atomic-free 2-stage deterministic fused K+V EXL3 MUL1 projection (3.0-6.0 bpw) with inline Had128."""
+    if x_rot_k.ndim != 2 or x_rot_v.shape != x_rot_k.shape:
+        raise ValueError("x_rot_k and x_rot_v must be matching 2D [M, K] tensors")
+    if k_out.ndim != 2 or v_out.shape != k_out.shape:
+        raise ValueError("k_out and v_out must be matching 2D [M, N] tensors")
+    m, k = int(x_rot_k.shape[0]), int(x_rot_k.shape[1])
+    n = int(k_out.shape[1])
+    if k_out.shape[0] != m or m <= 0 or k <= 0 or n <= 0 or (k & 15) != 0 or (n & 127) != 0:
+        raise ValueError(f"invalid shapes M={m}, K={k}, N={n}")
+    if split_k <= 0 or split_k > (k >> 4):
+        raise ValueError(f"invalid split_k={split_k} for K={k}")
+    if any(t.dtype != torch.float16 or not t.is_contiguous() for t in (x_rot_k, x_rot_v, k_svh, v_svh)):
+        raise ValueError("x_rot_k, x_rot_v, k_svh, v_svh must be contiguous FP16 tensors")
+    if k_svh.shape != (n,) or v_svh.shape != (n,):
+        raise ValueError("k_svh and v_svh must have shape (N,)")
+    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (k_out, v_out)):
+        raise ValueError("k_out and v_out must be contiguous BF16 tensors")
+    k_trellis, v_trellis = _validate_trellis_pair(k_trellis, v_trellis, k, n, half_bits=int(half_bits))
+    m_blks = (m + 15) >> 4
+    total_groups = (n >> 7) * 2
+    if c_tmp.dtype != torch.float32 or not c_tmp.is_contiguous() or c_tmp.numel() < m_blks * total_groups * split_k * 16 * 128:
+        raise ValueError("c_tmp buffer too small, non-contiguous, or wrong dtype")
+    lib = prepare_muse_glimmer_kernels(x_rot_k.device, kernel_cache=kernel_cache)
+    rc = lib.launch_exl3_kv_pair_2stage_had128(
+        x_rot_k.data_ptr(),
+        x_rot_v.data_ptr(),
+        k_trellis.data_ptr(),
+        v_trellis.data_ptr(),
+        k_svh.data_ptr(),
+        v_svh.data_ptr(),
+        c_tmp.data_ptr(),
+        k_out.data_ptr(),
+        v_out.data_ptr(),
+        m,
+        k,
+        n,
+        int(half_bits),
+        int(split_k),
+        _stream_ptr(x_rot_k.device),
+    )
+    if rc != 0:
+        raise RuntimeError(f"launch_exl3_kv_pair_2stage_had128 failed with status {rc}")
+    return k_out, v_out
 
 
 def fused_exl3_kv_pair_k4_2stage(
@@ -1760,47 +1852,20 @@ def fused_exl3_kv_pair_k4_2stage(
     kernel_cache: Path | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run atomic-free 2-stage deterministic fused K+V EXL3 4.0 bpw projection with inline Had128."""
-    if x_rot_k.ndim != 2 or x_rot_v.shape != x_rot_k.shape:
-        raise ValueError("x_rot_k and x_rot_v must be matching 2D [M, K] tensors")
-    if k_out.ndim != 2 or v_out.shape != k_out.shape:
-        raise ValueError("k_out and v_out must be matching 2D [M, N] tensors")
-    m, k = int(x_rot_k.shape[0]), int(x_rot_k.shape[1])
-    n = int(k_out.shape[1])
-    if k_out.shape[0] != m or m <= 0 or k <= 0 or n <= 0 or (k & 15) != 0 or (n & 127) != 0:
-        raise ValueError(f"invalid shapes M={m}, K={k}, N={n}")
-    if split_k <= 0 or split_k > (k >> 4):
-        raise ValueError(f"invalid split_k={split_k} for K={k}")
-    if any(t.dtype != torch.float16 or not t.is_contiguous() for t in (x_rot_k, x_rot_v, k_svh, v_svh)):
-        raise ValueError("x_rot_k, x_rot_v, k_svh, v_svh must be contiguous FP16 tensors")
-    if k_svh.shape != (n,) or v_svh.shape != (n,):
-        raise ValueError("k_svh and v_svh must have shape (N,)")
-    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (k_out, v_out)):
-        raise ValueError("k_out and v_out must be contiguous BF16 tensors")
-    k_trellis, v_trellis = _validate_k4_trellis_pair(k_trellis, v_trellis, k, n)
-    m_blks = (m + 15) >> 4
-    total_groups = (n >> 7) * 2
-    if c_tmp.dtype != torch.float32 or not c_tmp.is_contiguous() or c_tmp.numel() < m_blks * total_groups * split_k * 16 * 128:
-        raise ValueError("c_tmp buffer too small, non-contiguous, or wrong dtype")
-    lib = prepare_muse_glimmer_kernels(x_rot_k.device, kernel_cache=kernel_cache)
-    rc = lib.launch_exl3_kv_pair_k4_2stage_had128(
-        x_rot_k.data_ptr(),
-        x_rot_v.data_ptr(),
-        k_trellis.data_ptr(),
-        v_trellis.data_ptr(),
-        k_svh.data_ptr(),
-        v_svh.data_ptr(),
-        c_tmp.data_ptr(),
-        k_out.data_ptr(),
-        v_out.data_ptr(),
-        m,
-        k,
-        n,
-        int(split_k),
-        _stream_ptr(x_rot_k.device),
+    return fused_exl3_kv_pair_2stage(
+        x_rot_k,
+        x_rot_v,
+        k_trellis,
+        v_trellis,
+        k_svh,
+        v_svh,
+        c_tmp,
+        k_out,
+        v_out,
+        half_bits=8,
+        split_k=split_k,
+        kernel_cache=kernel_cache,
     )
-    if rc != 0:
-        raise RuntimeError(f"launch_exl3_kv_pair_k4_2stage_had128 failed with status {rc}")
-    return k_out, v_out
 
 
 @torch.library.custom_op(
@@ -1906,4 +1971,118 @@ def op_exl3_kv_pair_k4_2stage_into(
     """In-place atomic-free 2-stage fused K+V EXL3 4.0 bpw projection from pre-rotated FP16 inputs."""
     _op_exl3_kv_pair_k4_2stage_into(
         x_rot_k, x_rot_v, k_trellis, v_trellis, k_svh, v_svh, c_tmp, k_out, v_out, int(split_k)
+    )
+
+
+@torch.library.custom_op(
+    "flare::muse_glimmer_kv_pair_bf16_into",
+    mutates_args=("x_rot_k", "x_rot_v", "c_tmp", "k_out", "v_out"),
+)
+def _op_exl3_kv_pair_bf16_into(
+    x_bf16: torch.Tensor,
+    k_suh: torch.Tensor,
+    v_suh: torch.Tensor,
+    k_trellis: torch.Tensor,
+    v_trellis: torch.Tensor,
+    k_svh: torch.Tensor,
+    v_svh: torch.Tensor,
+    x_rot_k: torch.Tensor,
+    x_rot_v: torch.Tensor,
+    c_tmp: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    half_bits: int,
+    split_k: int,
+) -> None:
+    from hyperflare_recipes.components.trellis_linear import had128_pre_scale
+
+    had128_pre_scale(x_bf16, k_suh, x_rot_k)
+    had128_pre_scale(x_bf16, v_suh, x_rot_v)
+    fused_exl3_kv_pair_2stage(
+        x_rot_k, x_rot_v, k_trellis, v_trellis, k_svh, v_svh, c_tmp, k_out, v_out,
+        half_bits=half_bits, split_k=split_k,
+    )
+
+
+@_op_exl3_kv_pair_bf16_into.register_fake
+def _fake_exl3_kv_pair_bf16_into(
+    x_bf16, k_suh, v_suh, k_trellis, v_trellis, k_svh, v_svh,
+    x_rot_k, x_rot_v, c_tmp, k_out, v_out, half_bits, split_k,
+) -> None:
+    del x_bf16, k_suh, v_suh, k_trellis, v_trellis, k_svh, v_svh
+    del x_rot_k, x_rot_v, c_tmp, k_out, v_out, half_bits, split_k
+
+
+def op_exl3_kv_pair_bf16_into(
+    x_bf16: torch.Tensor,
+    k_suh: torch.Tensor,
+    v_suh: torch.Tensor,
+    k_trellis: torch.Tensor,
+    v_trellis: torch.Tensor,
+    k_svh: torch.Tensor,
+    v_svh: torch.Tensor,
+    x_rot_k: torch.Tensor,
+    x_rot_v: torch.Tensor,
+    c_tmp: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    *,
+    half_bits: int = 8,
+    split_k: int = 32,
+) -> None:
+    """In-place pre-Had128 + atomic-free 2-stage fused K+V EXL3 MUL1 projection (3.0-6.0 bpw)."""
+    _op_exl3_kv_pair_bf16_into(
+        x_bf16, k_suh, v_suh, k_trellis, v_trellis, k_svh, v_svh,
+        x_rot_k, x_rot_v, c_tmp, k_out, v_out, int(half_bits), int(split_k),
+    )
+
+
+@torch.library.custom_op(
+    "flare::muse_glimmer_kv_pair_2stage_into",
+    mutates_args=("c_tmp", "k_out", "v_out"),
+)
+def _op_exl3_kv_pair_2stage_into(
+    x_rot_k: torch.Tensor,
+    x_rot_v: torch.Tensor,
+    k_trellis: torch.Tensor,
+    v_trellis: torch.Tensor,
+    k_svh: torch.Tensor,
+    v_svh: torch.Tensor,
+    c_tmp: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    half_bits: int,
+    split_k: int,
+) -> None:
+    fused_exl3_kv_pair_2stage(
+        x_rot_k, x_rot_v, k_trellis, v_trellis, k_svh, v_svh, c_tmp, k_out, v_out,
+        half_bits=half_bits, split_k=split_k,
+    )
+
+
+@_op_exl3_kv_pair_2stage_into.register_fake
+def _fake_exl3_kv_pair_2stage_into(
+    x_rot_k, x_rot_v, k_trellis, v_trellis, k_svh, v_svh, c_tmp, k_out, v_out, half_bits, split_k
+) -> None:
+    del x_rot_k, x_rot_v, k_trellis, v_trellis, k_svh, v_svh, c_tmp, k_out, v_out, half_bits, split_k
+
+
+def op_exl3_kv_pair_2stage_into(
+    x_rot_k: torch.Tensor,
+    x_rot_v: torch.Tensor,
+    k_trellis: torch.Tensor,
+    v_trellis: torch.Tensor,
+    k_svh: torch.Tensor,
+    v_svh: torch.Tensor,
+    c_tmp: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    *,
+    half_bits: int = 8,
+    split_k: int = 32,
+) -> None:
+    """In-place atomic-free 2-stage fused K+V EXL3 MUL1 projection (3.0-6.0 bpw) from pre-rotated FP16 inputs."""
+    _op_exl3_kv_pair_2stage_into(
+        x_rot_k, x_rot_v, k_trellis, v_trellis, k_svh, v_svh,
+        c_tmp, k_out, v_out, int(half_bits), int(split_k),
     )

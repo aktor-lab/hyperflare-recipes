@@ -582,3 +582,60 @@ def test_cuda_exl3_trellis_gemv_k6_lmhead_quad_argmax_odd_n_blocks(n):
     fused_exl3_trellis_batched_tc(x_rot, trellis, svh, ref, half_bits=12, split_k=1)
     assert torch.nn.functional.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0) > 0.9999
     assert (out.float() - ref.float()).abs().max().item() < 0.05
+
+
+def test_exl3_kv_pair_2stage_rejects_bad_half_bits_and_bytes():
+    """Validate CPU argument checks for multi-bitrate fused_exl3_kv_pair_2stage."""
+    from hyperflare_recipes.components.muse_glimmer_kernels import fused_exl3_kv_pair_2stage
+
+    m, k, n = 4, 256, 256
+    xk = torch.zeros((m, k), dtype=torch.float16)
+    xv = torch.zeros((m, k), dtype=torch.float16)
+    svh = torch.ones((n,), dtype=torch.float16)
+    k_out = torch.empty((m, n), dtype=torch.bfloat16)
+    v_out = torch.empty((m, n), dtype=torch.bfloat16)
+    c_tmp = torch.empty((1 * 4 * 4 * 16 * 128,), dtype=torch.float32)
+    t_k3 = torch.zeros((k // 16, n // 16, 48), dtype=torch.int16)
+
+    with pytest.raises(ValueError, match="half_bits"):
+        fused_exl3_kv_pair_2stage(xk, xv, t_k3, t_k3, svh, svh, c_tmp, k_out, v_out, half_bits=9, split_k=4)
+    with pytest.raises(ValueError, match="expected"):
+        fused_exl3_kv_pair_2stage(xk, xv, t_k3, t_k3, svh, svh, c_tmp, k_out, v_out, half_bits=8, split_k=4)
+
+
+@pytest.mark.skipif(not RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA GPU")
+@pytest.mark.parametrize("half_bits", [6, 7, 8, 10, 12])
+@pytest.mark.parametrize("m", [1, 16])
+def test_cuda_exl3_kv_pair_2stage_all_bitrates_parity(half_bits, m):
+    """Verify 3.0-6.0 bpw fused 2-stage K+V pair matches fused_exl3_trellis_batched_tc."""
+    from hyperflare_recipes.components.muse_glimmer_kernels import fused_exl3_kv_pair_2stage
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(17 + half_bits + m)
+    k, n, sk = 512, 256, 8
+    tile_i16 = 8 * half_bits
+    xk = (torch.randn((m, k), device=dev) * 0.25).to(torch.float16)
+    xv = (torch.randn((m, k), device=dev) * 0.25).to(torch.float16)
+    kt = torch.randint(-32768, 32767, (k // 16, n // 16, tile_i16), dtype=torch.int16, device=dev)
+    vt = torch.randint(-32768, 32767, (k // 16, n // 16, tile_i16), dtype=torch.int16, device=dev)
+    k_svh = torch.where(torch.rand((n,), device=dev) > 0.5, 1.0, -1.0).to(torch.float16)
+    v_svh = torch.where(torch.rand((n,), device=dev) > 0.5, 1.0, -1.0).to(torch.float16)
+
+    c_tmp = torch.empty((1 * 4 * sk * 16 * 128,), dtype=torch.float32, device=dev)
+    k_out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    v_out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    # Also test flattened 1D int32 trellis view matching PreparedTrellis256DenseWeight
+    fused_exl3_kv_pair_2stage(
+        xk, xv, kt.view(torch.int32).reshape(-1), vt.view(torch.int32).reshape(-1),
+        k_svh, v_svh, c_tmp, k_out, v_out, half_bits=half_bits, split_k=sk,
+    )
+    ref_k = torch.empty_like(k_out)
+    ref_v = torch.empty_like(v_out)
+    fused_exl3_trellis_batched_tc(xk, kt, k_svh, ref_k, half_bits=half_bits, split_k=1)
+    fused_exl3_trellis_batched_tc(xv, vt, v_svh, ref_v, half_bits=half_bits, split_k=1)
+    torch.cuda.synchronize()
+    for cand, ref in ((k_out, ref_k), (v_out, ref_v)):
+        assert torch.isfinite(cand).all()
+        cos = torch.nn.functional.cosine_similarity(cand.float().flatten(), ref.float().flatten(), dim=0).item()
+        assert cos > 0.9999
+        assert torch.allclose(cand.float(), ref.float(), rtol=2e-2, atol=5e-2)
