@@ -74,7 +74,7 @@ class SpeculativePreparation(DFlash2Preparation):
             scratch,
             decoder=partial(_target_decoder, embedding_runtime=embedding_runtime),
             embedding=weights.embedding,
-            head=weights.head,
+            head=weights.draft_head if weights.draft_head is not None else weights.head,
             page_tokens=PAGE_TOKENS,
             completion=completion,
             frame=frame,

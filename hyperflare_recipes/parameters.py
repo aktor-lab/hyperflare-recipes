@@ -336,6 +336,30 @@ class ExpertScaleCompressionParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class TwoStageLmHeadParameters(ParameterGroup):
+    """Opt-in two-stage 1-bit coarse-to-fine DFlash-2 draft LM head shortlist (>= 24 GB TP1)."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        False,
+        flag="--two-stage-lm-head",
+        boolean_optional=True,
+        manifest_key="two_stage_lm_head",
+        dict_key="two_stage_lm_head",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="off",
+        help="use a 1-bit sign coarse screen plus exact BF16 refine shortlist for the DFlash-2 draft LM head"
+             " while keeping the target LM head exact (opt-in for >= 24 GB TP1; default off)",
+        status_label=lambda v: "two-stage draft LM head" if v else None,
+    )
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise TypeError("two_stage_lm_head must be a boolean")
+
+
+@dataclass(frozen=True)
 class OnlineMXFP8Parameters(ParameterGroup):
     """On-load conversion of eligible BF16 projections to MXFP8 or Q8_0."""
 

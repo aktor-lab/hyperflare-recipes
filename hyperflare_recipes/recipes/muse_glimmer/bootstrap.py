@@ -95,9 +95,17 @@ class PreparationConfig(BasePreparationConfig):
     def online_mxfp8(self) -> bool:
         return self.parameters.online_mxfp8.enabled
 
+    @property
+    def two_stage_lm_head(self) -> bool:
+        return self.parameters.two_stage_lm_head.enabled
+
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, MuseGlimmerParameters):
             raise TypeError("Muse-Glimmer PreparationConfig requires MuseGlimmerParameters")
+        if self.two_stage_lm_head and len(self.devices) != 1:
+            raise ValueError("Muse-Glimmer --two-stage-lm-head requires single-GPU TP1")
+        if self.two_stage_lm_head and not self.dflash:
+            raise ValueError("Muse-Glimmer --two-stage-lm-head accelerates DFlash-2 draft shortlist selection and requires enabled DFlash-2 speculation")
         resolve_kv_dtype(self.kv_cache_dtype)
         if self.mtp_only and (
             not self.dflash
@@ -196,6 +204,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
         online_mxfp8=config.online_mxfp8,
+        two_stage_lm_head=config.two_stage_lm_head,
+        kernel_cache=config.kernel_cache,
     )
     del manifest
     release_unused()
@@ -203,6 +213,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         from hyperflare_recipes.components.muse_glimmer_kernels import prepare_muse_glimmer_kernels
 
         prepare_muse_glimmer_kernels(device, kernel_cache=config.kernel_cache)
+    if config.two_stage_lm_head and device.type == "cuda":
+        from hyperflare_recipes.components.two_stage_lm_head import prepare_two_stage_lm_head_kernels
+
+        prepare_two_stage_lm_head_kernels(device, kernel_cache=config.kernel_cache)
     layout = continuation_layout(weights.config, shard, kv_dtype=kv_dtype, dflash=config.dflash)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -287,6 +301,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     draft=None if weights.config.draft is None else weights.config.draft.text,
                     draft_headers=draft_headers,
                     online_mxfp8=config.online_mxfp8,
+                    two_stage_lm_head=config.two_stage_lm_head,
                     kv_dtype=kv_dtype_name,
                     world_size=world_size,
                     contract="muse-glimmer.text.v1",

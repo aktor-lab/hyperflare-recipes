@@ -75,6 +75,7 @@ class PreparedVocabularyProjection:
         from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
         from .trellis_linear import PreparedTrellisProjection, WidenedTrellisProjection
+        from .two_stage_lm_head import TwoStageLmHeadWeight, TwoStageVocabularyProjection
 
         self.row_indices = row_indices
         if isinstance(weight, torch.Tensor):
@@ -82,6 +83,16 @@ class PreparedVocabularyProjection:
                 raise ValueError("vocabulary projection plan_override requires a quantized head weight")
             self.projection = UnquantizedProjection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
+        elif isinstance(weight, TwoStageLmHeadWeight):
+            if plan_override is not None:
+                raise ValueError("vocabulary projection plan_override is not supported for TwoStageLmHeadWeight")
+            self.projection = TwoStageVocabularyProjection(
+                source,
+                weight,
+                local_output,
+                session=session,
+                name=f"{name}.projection",
+            )
         elif isinstance(weight, TensorFP8Weight):
             if plan_override is not None:
                 raise ValueError("vocabulary projection plan_override is not supported for TensorFP8Weight")

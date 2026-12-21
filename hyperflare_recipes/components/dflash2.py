@@ -37,6 +37,7 @@ from hyperflare_recipes.components.shortlist_topk import (
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.examples import declaration_tensor
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from hyperflare_recipes.components.two_stage_lm_head import TwoStageLmHeadWeight
 from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 
 PAGE_TOKENS = 128
@@ -536,6 +537,9 @@ class PreparedDraft:
         self.top_k = c.text["dflash_config"]["selector_top_k"]
         self.world_size = weights.shard.world_size
         self.shortlist_output = bool(shortlist_only)
+        self._two_stage_shortlist_head = (
+            self.shortlist_output and isinstance(head, TwoStageLmHeadWeight) and self.world_size == 1
+        )
         head_hidden = s.hidden[:head_rows]
         head_local_logits = s.local_logits[:head_rows]
         head_gathered_logits = s.gathered_logits[:head_rows]
@@ -741,8 +745,18 @@ class PreparedDraft:
                         hidden = self.norm(embedding[sample_indices])
         positions = self._output_positions
         if self.shortlist_output:
-            local_logits = self.head(hidden)
-            shortlist = self._shortlist_from_local_logits(local_logits)
+            if self._two_stage_shortlist_head:
+                unary, ids = self.head.projection.shortlist(
+                    hidden,
+                    top_k=self.top_k,
+                    vocab_offset=0,
+                    output_multiplier=self.multiplier,
+                    softcap=0.0 if self.softcap is None else float(self.softcap),
+                )
+                shortlist = (unary.view(-1, positions, self.top_k), ids.view(-1, positions, self.top_k))
+            else:
+                local_logits = self.head(hidden)
+                shortlist = self._shortlist_from_local_logits(local_logits)
             selector_features = self.selector.prepare_features(hidden.view(-1, positions, self.hidden_size))
             return hidden, shortlist, selector_features
         logits = self.head(hidden)

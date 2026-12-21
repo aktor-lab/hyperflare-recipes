@@ -114,6 +114,7 @@ class ModelWeights:
     layers: tuple[LayerWeights, ...]
     allocated_bytes: int
     draft: object | None = None
+    draft_head: object | None = None
     vision: object | None = None
     scale_scratch: tuple = ()
 
@@ -128,7 +129,11 @@ class ModelWeights:
         core_storage=None,
         draft_snapshot=None,
         online_mxfp8: bool = False,
+        two_stage_lm_head: bool = False,
+        kernel_cache=None,
     ):
+        if two_stage_lm_head and shard.world_size != 1:
+            raise ValueError("Muse-Glimmer --two-stage-lm-head requires single-GPU TP1")
         before = allocated_tensor_bytes(device)
         with (
             transient_storage_context(core_storage),
@@ -146,7 +151,11 @@ class ModelWeights:
                 extent=(slice(None), slice(first, last)),
             )
             norm = loader.load_tensor(PREFIX + ".norm.weight", dtype=torch.bfloat16)
-            head = loader.load_head()
+            if two_stage_lm_head and draft_snapshot is not None:
+                head, draft_head = loader.load_head_with_draft_two_stage(kernel_cache=kernel_cache)
+            else:
+                head = loader.load_head()
+                draft_head = None
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
         draft = None
         if draft_snapshot is not None:
@@ -170,6 +179,7 @@ class ModelWeights:
             layers=layers,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             draft=draft,
+            draft_head=draft_head,
         )
 
 
@@ -373,6 +383,56 @@ class MuseGlimmerWeightLoader(DirectWeightLoader):
             copied = self.load_tensor("lm_head.weight", dtype=torch.bfloat16, extent=(slice(first, last), slice(None)), temporary=True)
             head[: last - first].copy_(copied)
         return head
+
+    def load_head_with_draft_two_stage(self, *, kernel_cache=None):
+        """Load the exact target LM head plus a two-stage DFlash-2 draft shortlist LM head (TP1)."""
+        if self.shard.world_size != 1:
+            raise ValueError("Muse-Glimmer --two-stage-lm-head requires single-GPU TP1")
+        if is_exl3_linear_prefix(self._sources, "lm_head"):
+            first, last, width = self.config.exl3_vocabulary_partition(self.shard)
+            from hyperflare_recipes.components.trellis_linear import (
+                exl3_bits_from_tile_i16,
+                exl3_half_bits,
+                prepare_trellis_dense_weight,
+            )
+            from hyperflare_recipes.components.two_stage_lm_head import (
+                build_two_stage_lm_head_from_exl3_parts,
+            )
+
+            trellis, suh, svh, codebook, marker = self.load_trellis_linear_parts(
+                "lm_head", rows=(first, last), pad_rows_to=width
+            )
+            if codebook != "mul1":
+                raise ValueError(
+                    f"Muse-Glimmer --two-stage-lm-head requires EXL3 mul1 lm_head codebook, got {codebook!r}"
+                )
+            bits = exl3_bits_from_tile_i16(int(trellis.shape[-1]), codebook="mul1")
+            half_bits = exl3_half_bits(bits, codebook="mul1")
+            draft_head = build_two_stage_lm_head_from_exl3_parts(
+                trellis,
+                suh,
+                svh,
+                half_bits=half_bits,
+                vocab_size=self.config.vocabulary,
+                kernel_cache=kernel_cache,
+            )
+            head = prepare_trellis_dense_weight(
+                trellis,
+                suh,
+                svh,
+                mul1=marker,
+                mcg=None,
+            )
+            return head, draft_head
+        head = self.load_head()
+        from hyperflare_recipes.components.two_stage_lm_head import build_two_stage_lm_head_from_bf16
+
+        draft_head = build_two_stage_lm_head_from_bf16(
+            head,
+            vocab_size=self.config.vocabulary,
+            kernel_cache=kernel_cache,
+        )
+        return head, draft_head
 
     def load_layer(self, layer: int) -> LayerWeights:
         prefix = f"{PREFIX}.layers.{layer}"

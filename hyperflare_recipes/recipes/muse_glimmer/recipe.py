@@ -25,6 +25,7 @@ from hyperflare_recipes.parameters import (
     KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
+    TwoStageLmHeadParameters,
 )
 from .config import (
     ModelConfig,
@@ -107,6 +108,7 @@ class MuseGlimmerParameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()
+    two_stage_lm_head: TwoStageLmHeadParameters = TwoStageLmHeadParameters()
     kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(
         supported_dtypes=("fp8", "bf16"),
         bf16_rank_costs_fn=_muse_glimmer_bf16_rank_costs,
