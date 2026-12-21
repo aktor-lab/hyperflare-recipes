@@ -19,7 +19,10 @@ from hyperflare_recipes.components.muse_glimmer_kernels import (
     op_muse_head_norm_rope_qk,
 )
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
-from hyperflare_recipes.components.trellis_linear import PreparedTrellisProjection
+from hyperflare_recipes.components.trellis_linear import (
+    PreparedTrellisProjection,
+    _device_sm_count,
+)
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows
 from ignition.preparation.persistent import persistent_copy
 
@@ -113,6 +116,21 @@ class AttentionScratch:
 def head_norm(values: torch.Tensor, eps: float) -> torch.Tensor:
     """Weightless per-head RMSNorm matching ``MuseGlimmerRMSNorm(with_scale=False)``."""
     return torch.nn.functional.rms_norm(values, (values.shape[-1],), eps=eps)
+
+
+def _select_kv_pair_split_k(tokens: int, k_in: int, n_kv: int, sms: int) -> int:
+    """Choose SM-wave-filling split-K for atomic-free 2-stage fused K+V projection."""
+    total_groups = max((n_kv >> 7) * 2, 1)
+    max_sk = max(k_in >> 4, 1)
+    if tokens <= 16:
+        sk = max(32, (sms + total_groups - 1) // total_groups)
+    elif tokens <= 64:
+        sk = 32 if sms >= 128 else 16
+    elif tokens <= 128:
+        sk = 16 if sms >= 128 else 8
+    else:
+        sk = 8
+    return min(sk, max_sk)
 
 
 class PreparedAttention(torch.nn.Module):
@@ -225,6 +243,7 @@ class PreparedAttention(torch.nn.Module):
         self._use_fused_kv_pair = False
         self._kv_dims = None
         self._kv_half_bits = 8
+        self._kv_sms = _device_sm_count(source.device)
         self._kv_weights = None
 
         def _mul1_half_bits(w) -> int | None:
@@ -258,7 +277,7 @@ class PreparedAttention(torch.nn.Module):
             and k_hb is not None
             and k_hb == v_hb
             and int(weights.k_proj.out_features) == int(weights.v_proj.out_features)
-            and int(source.shape[0]) <= 128
+            and int(source.shape[0]) <= 256
         ):
             self._kv_dims = (int(weights.k_proj.in_features), int(weights.k_proj.out_features))
             self._kv_half_bits = int(k_hb)
@@ -522,10 +541,10 @@ class PreparedAttention(torch.nn.Module):
             )
         else:
             q = self.q_proj(flat)
-            if self._use_fused_kv_pair and tokens <= 128:
+            if self._use_fused_kv_pair and tokens <= 256:
                 k_suh, v_suh, k_t, v_t, k_svh, v_svh = self._kv_weights
                 k_in, n_kv = self._kv_dims
-                sk = 32 if tokens <= 16 else (16 if tokens <= 48 else 8)
+                sk = _select_kv_pair_split_k(tokens, k_in, n_kv, self._kv_sms)
                 m_blks = (tokens + 15) >> 4
                 total_groups = (n_kv >> 7) * 2
                 # Fresh per-call temporaries match PreparedTrellisProjection.functional() so
@@ -575,10 +594,10 @@ class PreparedAttention(torch.nn.Module):
             raise RuntimeError("Muse-Glimmer PreparedAttention requires active metadata during forward")
         tokens = q_in.shape[0]
         q = self.q_proj.run_from_rotated(q_in)
-        if self._use_fused_kv_pair and tokens <= 128:
+        if self._use_fused_kv_pair and tokens <= 256:
             _k_suh, _v_suh, k_t, v_t, k_svh, v_svh = self._kv_weights
-            _k_in, n_kv = self._kv_dims
-            sk = 32 if tokens <= 16 else (16 if tokens <= 48 else 8)
+            k_dim, n_kv = self._kv_dims
+            sk = _select_kv_pair_split_k(tokens, k_dim, n_kv, self._kv_sms)
             m_blks = (tokens + 15) >> 4
             total_groups = (n_kv >> 7) * 2
             c_tmp = torch.empty(

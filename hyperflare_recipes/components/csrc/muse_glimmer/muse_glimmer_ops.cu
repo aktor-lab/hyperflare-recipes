@@ -121,17 +121,31 @@ extern "C" int launch_exl3_oproj_sandwich_mlp(
     const size_t smem_bytes = static_cast<size_t>(H) * sizeof(__nv_bfloat16);
     if (smem_bytes > 48u * 1024u) return 4;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    exl3_oproj_sandwich_mlp_pre_had128_megakernel<<<M, 512, smem_bytes, st>>>(
-        reinterpret_cast<const half*>(o_raw),
-        reinterpret_cast<const half*>(svh_o),
-        reinterpret_cast<const __nv_bfloat16*>(w_post_attn),
-        reinterpret_cast<__nv_bfloat16*>(residual),
-        reinterpret_cast<const __nv_bfloat16*>(w_pre_ffn),
-        reinterpret_cast<const half*>(suh_gate),
-        reinterpret_cast<const half*>(suh_up),
-        reinterpret_cast<half*>(gate_in),
-        reinterpret_cast<half*>(up_in),
-        M, H);
+    if (H == 6656 && M <= 128) {
+        exl3_oproj_sandwich_mlp_reg26<<<M, 832, 0, st>>>(
+            reinterpret_cast<const half*>(o_raw),
+            reinterpret_cast<const half*>(svh_o),
+            reinterpret_cast<const __nv_bfloat16*>(w_post_attn),
+            reinterpret_cast<__nv_bfloat16*>(residual),
+            reinterpret_cast<const __nv_bfloat16*>(w_pre_ffn),
+            reinterpret_cast<const half*>(suh_gate),
+            reinterpret_cast<const half*>(suh_up),
+            reinterpret_cast<half*>(gate_in),
+            reinterpret_cast<half*>(up_in),
+            M, H);
+    } else {
+        exl3_oproj_sandwich_mlp_pre_had128_megakernel<<<M, 512, smem_bytes, st>>>(
+            reinterpret_cast<const half*>(o_raw),
+            reinterpret_cast<const half*>(svh_o),
+            reinterpret_cast<const __nv_bfloat16*>(w_post_attn),
+            reinterpret_cast<__nv_bfloat16*>(residual),
+            reinterpret_cast<const __nv_bfloat16*>(w_pre_ffn),
+            reinterpret_cast<const half*>(suh_gate),
+            reinterpret_cast<const half*>(suh_up),
+            reinterpret_cast<half*>(gate_in),
+            reinterpret_cast<half*>(up_in),
+            M, H);
+    }
     return (cudaPeekAtLastError() == cudaSuccess) ? 0 : 3;
 }
 
@@ -486,21 +500,39 @@ extern "C" int launch_exl3_down_sandwich_qkvg(
     const size_t smem_bytes = static_cast<size_t>(H) * sizeof(__nv_bfloat16);
     if (smem_bytes > 48 * 1024) return 2;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    exl3_down_sandwich_qkvg_pre_had128_megakernel<<<M, 512, smem_bytes, st>>>(
-        reinterpret_cast<const half*>(down_raw),
-        reinterpret_cast<const half*>(svh_down),
-        reinterpret_cast<const __nv_bfloat16*>(w_post_ffn),
-        reinterpret_cast<__nv_bfloat16*>(residual),
-        reinterpret_cast<const __nv_bfloat16*>(w_next_in),
-        reinterpret_cast<const half*>(suh_q),
-        reinterpret_cast<const half*>(suh_k),
-        reinterpret_cast<const half*>(suh_v),
-        reinterpret_cast<const half*>(suh_g),
-        reinterpret_cast<half*>(q_in),
-        reinterpret_cast<half*>(k_in),
-        reinterpret_cast<half*>(v_in),
-        reinterpret_cast<half*>(g_in),
-        M, H, eps_post, eps_pre);
+    if (H == 6656 && M <= 128) {
+        exl3_down_sandwich_qkvg_reg26<<<M, 832, 0, st>>>(
+            reinterpret_cast<const half*>(down_raw),
+            reinterpret_cast<const half*>(svh_down),
+            reinterpret_cast<const __nv_bfloat16*>(w_post_ffn),
+            reinterpret_cast<__nv_bfloat16*>(residual),
+            reinterpret_cast<const __nv_bfloat16*>(w_next_in),
+            reinterpret_cast<const half*>(suh_q),
+            reinterpret_cast<const half*>(suh_k),
+            reinterpret_cast<const half*>(suh_v),
+            reinterpret_cast<const half*>(suh_g),
+            reinterpret_cast<half*>(q_in),
+            reinterpret_cast<half*>(k_in),
+            reinterpret_cast<half*>(v_in),
+            reinterpret_cast<half*>(g_in),
+            M, H, eps_post, eps_pre);
+    } else {
+        exl3_down_sandwich_qkvg_pre_had128_megakernel<<<M, 512, smem_bytes, st>>>(
+            reinterpret_cast<const half*>(down_raw),
+            reinterpret_cast<const half*>(svh_down),
+            reinterpret_cast<const __nv_bfloat16*>(w_post_ffn),
+            reinterpret_cast<__nv_bfloat16*>(residual),
+            reinterpret_cast<const __nv_bfloat16*>(w_next_in),
+            reinterpret_cast<const half*>(suh_q),
+            reinterpret_cast<const half*>(suh_k),
+            reinterpret_cast<const half*>(suh_v),
+            reinterpret_cast<const half*>(suh_g),
+            reinterpret_cast<half*>(q_in),
+            reinterpret_cast<half*>(k_in),
+            reinterpret_cast<half*>(v_in),
+            reinterpret_cast<half*>(g_in),
+            M, H, eps_post, eps_pre);
+    }
     return (cudaPeekAtLastError() == cudaSuccess) ? 0 : 3;
 }
 

@@ -227,3 +227,150 @@ void exl3_oproj_sandwich_mlp_pre_had128_megakernel(
         }
     }
 }
+
+__device__ __forceinline__ void mg_op_pre_had128_store_vec(
+    const float xn[4],
+    const half* __restrict__ suh,
+    half* __restrict__ out,
+    int col,
+    size_t off)
+{
+    const uint2 s = *reinterpret_cast<const uint2*>(suh + col);
+    const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&s.x));
+    const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&s.y));
+    float v[4] = {xn[0] * f01.x, xn[1] * f01.y, xn[2] * f23.x, xn[3] * f23.y};
+    mg_op_fwht128_warp(v);
+    const half2 h01 = __floats2half2_rn(v[0], v[1]);
+    const half2 h23 = __floats2half2_rn(v[2], v[3]);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&h01);
+    u.y = *reinterpret_cast<const uint32_t*>(&h23);
+    *reinterpret_cast<uint2*>(out + off) = u;
+}
+
+// Register-resident 26-warp (832-thread) specialization for H = 6656 = 52 * 128
+// when M <= 128 (one CTA per SM). Each warp holds 2 exact 128-element blocks in
+// registers, eliminating the 13 KB shared-memory round-trip and balancing the
+// block loop to 2 iterations with zero idle warps.
+extern "C" __global__ __launch_bounds__(832, 1)
+void exl3_oproj_sandwich_mlp_reg26(
+    const half* __restrict__ o_raw,
+    const half* __restrict__ svh_o,
+    const __nv_bfloat16* __restrict__ w_post_attn,
+    __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ w_pre_ffn,
+    const half* __restrict__ suh_gate,
+    const half* __restrict__ suh_up,
+    half* __restrict__ gate_in,
+    half* __restrict__ up_in,
+    int M, int H)
+{
+    const int m = blockIdx.x;
+    if (m >= M || H != 6656) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t row_off = static_cast<size_t>(m) * 6656;
+
+    __shared__ float sm_red[26];
+    const int cols[2] = {(warp << 7) + (lane << 2), ((warp + 26) << 7) + (lane << 2)};
+
+    float reg[2][4];
+    float ss1 = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int col = cols[b];
+        const uint2 r = __ldcs(reinterpret_cast<const uint2*>(o_raw + row_off + col));
+        const uint2 s = *reinterpret_cast<const uint2*>(svh_o + col);
+        const float2 r01 = __half22float2(*reinterpret_cast<const half2*>(&r.x));
+        const float2 r23 = __half22float2(*reinterpret_cast<const half2*>(&r.y));
+        const float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&s.x));
+        const float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&s.y));
+        float v[4] = {r01.x, r01.y, r23.x, r23.y};
+        mg_op_fwht128_warp(v);
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(v[0] * s01.x, v[1] * s01.y);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(v[2] * s23.x, v[3] * s23.y);
+        const float2 f01 = __bfloat1622float2(b01);
+        const float2 f23 = __bfloat1622float2(b23);
+        reg[b][0] = f01.x;
+        reg[b][1] = f01.y;
+        reg[b][2] = f23.x;
+        reg[b][3] = f23.y;
+        ss1 += f01.x * f01.x + f01.y * f01.y + f23.x * f23.x + f23.y * f23.y;
+    }
+    ss1 = mg_op_warp_sum(ss1);
+    if (lane == 0) sm_red[warp] = ss1;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 26) ? sm_red[lane] : 0.0f;
+        #pragma unroll
+        for (int k = 16; k > 0; k >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, k);
+        }
+        if (lane == 0) sm_red[0] = rsqrtf(v / 6656.0f + 1e-8f);
+    }
+    __syncthreads();
+    const float inv1 = sm_red[0];
+
+    float ss2 = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int col = cols[b];
+        const size_t off = row_off + col;
+        const uint2 wr = *reinterpret_cast<const uint2*>(w_post_attn + col);
+        const uint2 rr = *reinterpret_cast<const uint2*>(residual + off);
+        const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.x));
+        const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.y));
+        const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rr.x));
+        const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rr.y));
+        const __nv_bfloat162 n01 = __floats2bfloat162_rn(
+            reg[b][0] * inv1 * (1.0f + w01.x), reg[b][1] * inv1 * (1.0f + w01.y));
+        const __nv_bfloat162 n23 = __floats2bfloat162_rn(
+            reg[b][2] * inv1 * (1.0f + w23.x), reg[b][3] * inv1 * (1.0f + w23.y));
+        const float2 nf01 = __bfloat1622float2(n01);
+        const float2 nf23 = __bfloat1622float2(n23);
+        const __nv_bfloat162 res01 = __floats2bfloat162_rn(r01.x + nf01.x, r01.y + nf01.y);
+        const __nv_bfloat162 res23 = __floats2bfloat162_rn(r23.x + nf23.x, r23.y + nf23.y);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&res01);
+        u.y = *reinterpret_cast<const uint32_t*>(&res23);
+        *reinterpret_cast<uint2*>(residual + off) = u;
+        const float2 rf01 = __bfloat1622float2(res01);
+        const float2 rf23 = __bfloat1622float2(res23);
+        reg[b][0] = rf01.x;
+        reg[b][1] = rf01.y;
+        reg[b][2] = rf23.x;
+        reg[b][3] = rf23.y;
+        ss2 += rf01.x * rf01.x + rf01.y * rf01.y + rf23.x * rf23.x + rf23.y * rf23.y;
+    }
+    ss2 = mg_op_warp_sum(ss2);
+    if (lane == 0) sm_red[warp] = ss2;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 26) ? sm_red[lane] : 0.0f;
+        #pragma unroll
+        for (int k = 16; k > 0; k >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, k);
+        }
+        if (lane == 0) sm_red[0] = rsqrtf(v / 6656.0f + 1e-5f);
+    }
+    __syncthreads();
+    const float inv2 = sm_red[0];
+
+    #pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int col = cols[b];
+        const size_t off = row_off + col;
+        const uint2 wr = *reinterpret_cast<const uint2*>(w_pre_ffn + col);
+        const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.x));
+        const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.y));
+        const __nv_bfloat162 x01 = __floats2bfloat162_rn(
+            reg[b][0] * inv2 * (1.0f + w01.x), reg[b][1] * inv2 * (1.0f + w01.y));
+        const __nv_bfloat162 x23 = __floats2bfloat162_rn(
+            reg[b][2] * inv2 * (1.0f + w23.x), reg[b][3] * inv2 * (1.0f + w23.y));
+        const float2 xf01 = __bfloat1622float2(x01);
+        const float2 xf23 = __bfloat1622float2(x23);
+        const float xn[4] = {xf01.x, xf01.y, xf23.x, xf23.y};
+        mg_op_pre_had128_store_vec(xn, suh_gate, gate_in, col, off);
+        mg_op_pre_had128_store_vec(xn, suh_up, up_in, col, off);
+    }
+}

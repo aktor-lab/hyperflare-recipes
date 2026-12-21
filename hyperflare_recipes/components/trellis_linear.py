@@ -577,12 +577,19 @@ _WARMED_HAD128: set[tuple[int, torch.dtype]] = set()
 
 
 def _warmup_had128_kernels(device: torch.device, dtype: torch.dtype) -> None:
-    """Pre-compile the shape-polymorphic fused H128 Triton kernels before no-compile tuning."""
+    """Pre-compile the shape-polymorphic fused H128 kernels before no-compile tuning."""
     if device.type != "cuda":
         return
     key = (0 if device.index is None else int(device.index), dtype)
     if key in _WARMED_HAD128:
         return
+    from hyperflare_recipes.components.muse_glimmer_kernels import (
+        is_muse_glimmer_kernels_supported,
+        prepare_muse_glimmer_kernels,
+    )
+
+    if is_muse_glimmer_kernels_supported(device):
+        prepare_muse_glimmer_kernels(device)
     src = torch.empty((1, EXL3_HADAMARD_BLOCK_SIZE), dtype=dtype, device=device)
     vec = torch.ones((EXL3_HADAMARD_BLOCK_SIZE,), dtype=torch.float16, device=device)
     mid = torch.empty((1, EXL3_HADAMARD_BLOCK_SIZE), dtype=torch.float16, device=device)
@@ -607,7 +614,23 @@ def had128_pre_scale(src: torch.Tensor, suh: torch.Tensor, dst: torch.Tensor) ->
 
 
 def had128_post_scale(src: torch.Tensor, svh: torch.Tensor, dst: torch.Tensor) -> None:
-    """Apply ``dst = H128(src) * svh`` in one fused Triton launch (FP16 -> BF16/FP16)."""
+    """Apply ``dst = H128(src) * svh`` using CUDA warp-FWHT on SM120a/SM121a BF16 or Triton fallback."""
+    if (
+        src.dtype == torch.float16
+        and svh.dtype == torch.float16
+        and dst.dtype == torch.bfloat16
+        and src.is_contiguous()
+        and svh.is_contiguous()
+        and dst.is_contiguous()
+    ):
+        from hyperflare_recipes.components.muse_glimmer_kernels import (
+            fused_exl3_trellis_post_had128_epilogue,
+            is_muse_glimmer_kernels_supported,
+        )
+
+        if is_muse_glimmer_kernels_supported(src.device):
+            fused_exl3_trellis_post_had128_epilogue(src, svh, dst)
+            return
     rows, out_features = int(src.shape[0]), int(src.shape[1])
     num_blocks = out_features // EXL3_HADAMARD_BLOCK_SIZE
     _had128_post_scale_kernel[(rows * num_blocks,)](

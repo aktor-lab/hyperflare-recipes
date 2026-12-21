@@ -27,16 +27,20 @@ __device__ __forceinline__ uint32_t mgkv_ld_cs_u32(const uint32_t* ptr) {
     return v;
 }
 
-__device__ __forceinline__ half mgkv_mul1_bsum_centered_h(uint32_t state) {
-    const uint32_t prod = (state & 0xFFFFu) * 0x83DCD12Du;
-    uint32_t bsum;
-    asm("dp4a.u32.u32 %0, %1, 0x01010101, 0;" : "=r"(bsum) : "r"(prod));
-    return __short2half_rn(static_cast<short>(static_cast<int>(bsum) - 510));
-}
-
-__device__ __forceinline__ uint32_t mgkv_pack_h2(half lo, half hi) {
-    const half2 p = __halves2half2(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&p);
+// Bit-exact zero-I2F decode of two MUL1 trellis states to packed half2 (bsum - 510):
+// bsum in [0, 1020] -> (bsum | 0x6400) is exact FP16 (1024 + bsum).
+// Subtracting 1534.0h (0x65FE) yields exact FP16 (bsum - 510) with zero I2F ops.
+__device__ __forceinline__ uint32_t mgkv_mul1_pair_centered_h2(uint32_t s_lo, uint32_t s_hi) {
+    const uint32_t p0 = (s_lo & 0xFFFFu) * 0x83DCD12Du;
+    const uint32_t p1 = (s_hi & 0xFFFFu) * 0x83DCD12Du;
+    uint32_t b0, b1;
+    asm("dp4a.u32.u32 %0, %1, 0x01010101, 0;" : "=r"(b0) : "r"(p0));
+    asm("dp4a.u32.u32 %0, %1, 0x01010101, 0;" : "=r"(b1) : "r"(p1));
+    const uint32_t raw = (b0 | 0x6400u) | ((b1 | 0x6400u) << 16);
+    const uint32_t kSub = 0x65FE65FEu;
+    uint32_t out;
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(out) : "r"(raw), "r"(kSub));
+    return out;
 }
 
 __device__ __forceinline__ void mgkv_mma_m16n8k16_f16(
@@ -194,12 +198,12 @@ void exl3_kv_pair_k4_1launch_had128(
         mgkv_load_a_f16(a, sx0, sx1, x_base, eff_m, K, kt << 4, g, r);
 
         const uint32_t b_lo[2] = {
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(w_lo >> 12), mgkv_mul1_bsum_centered_h(w_lo >> 8)),
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(w_lo >> 4),  mgkv_mul1_bsum_centered_h(w_lo)),
+            mgkv_mul1_pair_centered_h2(w_lo >> 12, w_lo >> 8),
+            mgkv_mul1_pair_centered_h2(w_lo >> 4,  w_lo),
         };
         const uint32_t b_hi[2] = {
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(w_cur >> 12), mgkv_mul1_bsum_centered_h(w_cur >> 8)),
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(w_cur >> 4),  mgkv_mul1_bsum_centered_h(w_cur)),
+            mgkv_mul1_pair_centered_h2(w_cur >> 12, w_cur >> 8),
+            mgkv_mul1_pair_centered_h2(w_cur >> 4,  w_cur),
         };
         mgkv_mma_m16n8k16_f16(d_lo, a, b_lo, d_lo);
         mgkv_mma_m16n8k16_f16(d_hi, a, b_hi, d_hi);
@@ -378,12 +382,12 @@ void exl3_kv_pair_k4_stage1(
         mgkv_load_a_f16(a, sx0, sx1, x_base, eff_m, K, kt << 4, g, r);
 
         const uint32_t b_lo[2] = {
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(w_lo >> 12), mgkv_mul1_bsum_centered_h(w_lo >> 8)),
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(w_lo >> 4),  mgkv_mul1_bsum_centered_h(w_lo)),
+            mgkv_mul1_pair_centered_h2(w_lo >> 12, w_lo >> 8),
+            mgkv_mul1_pair_centered_h2(w_lo >> 4,  w_lo),
         };
         const uint32_t b_hi[2] = {
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(w_cur >> 12), mgkv_mul1_bsum_centered_h(w_cur >> 8)),
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(w_cur >> 4),  mgkv_mul1_bsum_centered_h(w_cur)),
+            mgkv_mul1_pair_centered_h2(w_cur >> 12, w_cur >> 8),
+            mgkv_mul1_pair_centered_h2(w_cur >> 4,  w_cur),
         };
         mgkv_mma_m16n8k16_f16(d_lo, a, b_lo, d_lo);
         mgkv_mma_m16n8k16_f16(d_hi, a, b_hi, d_hi);
@@ -400,26 +404,28 @@ void exl3_kv_pair_k4_stage1(
     const float b1 = sx1 * kBiasCentered;
 
     const size_t total_groups = static_cast<size_t>(n_groups << 1);
-    const size_t grp_idx = static_cast<size_t>(m_blk) * total_groups + group_id;
-    float* slot_base = c_tmp + (grp_idx * split_k + sp) * (16 * 128);
     const int col_lo = (warp << 4) + (r << 1);
     const int col_hi = col_lo + 8;
 
     if (g < eff_m) {
-        slot_base[g * 128 + col_lo + 0] = d_lo[0] * kInv + b0;
-        slot_base[g * 128 + col_lo + 1] = d_lo[1] * kInv + b0;
-        slot_base[g * 128 + col_hi + 0] = d_hi[0] * kInv + b0;
-        slot_base[g * 128 + col_hi + 1] = d_hi[1] * kInv + b0;
+        const size_t row_grp = (static_cast<size_t>(m_base + g) * total_groups + group_id) * split_k + sp;
+        float* dst = c_tmp + row_grp * 128;
+        dst[col_lo + 0] = d_lo[0] * kInv + b0;
+        dst[col_lo + 1] = d_lo[1] * kInv + b0;
+        dst[col_hi + 0] = d_hi[0] * kInv + b0;
+        dst[col_hi + 1] = d_hi[1] * kInv + b0;
     }
     if (g + 8 < eff_m) {
-        slot_base[(g + 8) * 128 + col_lo + 0] = d_lo[2] * kInv + b1;
-        slot_base[(g + 8) * 128 + col_lo + 1] = d_lo[3] * kInv + b1;
-        slot_base[(g + 8) * 128 + col_hi + 0] = d_hi[2] * kInv + b1;
-        slot_base[(g + 8) * 128 + col_hi + 1] = d_hi[3] * kInv + b1;
+        const size_t row_grp = (static_cast<size_t>(m_base + g + 8) * total_groups + group_id) * split_k + sp;
+        float* dst = c_tmp + row_grp * 128;
+        dst[col_lo + 0] = d_lo[2] * kInv + b1;
+        dst[col_lo + 1] = d_lo[3] * kInv + b1;
+        dst[col_hi + 0] = d_hi[2] * kInv + b1;
+        dst[col_hi + 1] = d_hi[3] * kInv + b1;
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 4)
+extern "C" __global__ __launch_bounds__(128, 8)
 void exl3_kv_pair_k4_reduce_had128(
     const float* __restrict__ c_tmp,
     const half* __restrict__ k_svh,
@@ -429,47 +435,58 @@ void exl3_kv_pair_k4_reduce_had128(
     int M, int N, int split_k)
 {
     const int group_id = blockIdx.x;
-    const int m_blk = blockIdx.y;
-    const int m_base = m_blk << 4;
+    const int row = blockIdx.y;
     const int n_groups = N >> 7;
-    if (m_base >= M || group_id >= (n_groups << 1)) return;
+    const bool active = (row < M) && (group_id < (n_groups << 1));
 
-    const bool is_v = (group_id >= n_groups);
-    const int n_blk = is_v ? (group_id - n_groups) : group_id;
-    const half* svh = is_v ? v_svh : k_svh;
-    __nv_bfloat16* out_bf16 = is_v ? v_out : k_out;
-
-    const int eff_m = min(16, M - m_base);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-
-    const size_t total_groups = static_cast<size_t>(n_groups << 1);
-    const size_t grp_idx = static_cast<size_t>(m_blk) * total_groups + group_id;
-    const float* grp_base = c_tmp + grp_idx * split_k * (16 * 128);
     const int col_local = lane << 2;
-    const int col_global = (n_blk << 7) + col_local;
-    const uint2 sr = *reinterpret_cast<const uint2*>(svh + col_global);
-    const half* sh = reinterpret_cast<const half*>(&sr);
-    const float sf[4] = {
-        __half2float(sh[0]), __half2float(sh[1]), __half2float(sh[2]), __half2float(sh[3])
-    };
 
-    for (int mr = warp; mr < eff_m; mr += 8) {
-        float v[4] = {0.f, 0.f, 0.f, 0.f};
-        for (int s = 0; s < split_k; ++s) {
-            const float4 p = *reinterpret_cast<const float4*>(grp_base + (s * 16 + mr) * 128 + col_local);
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    if (active) {
+        const size_t total_groups = static_cast<size_t>(n_groups << 1);
+        const float* base =
+            c_tmp + ((static_cast<size_t>(row) * total_groups + group_id) * split_k) * 128 + col_local;
+        for (int s = warp; s < split_k; s += 4) {
+            const float4 p = *reinterpret_cast<const float4*>(base + static_cast<size_t>(s) * 128);
             v[0] += p.x;
             v[1] += p.y;
             v[2] += p.z;
             v[3] += p.w;
         }
-        mgkv_fwht128_warp(v);
-        __nv_bfloat16 ob[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) ob[i] = __float2bfloat16(v[i] * sf[i]);
-        const size_t ooff = static_cast<size_t>(m_base + mr) * N + col_global;
-        *reinterpret_cast<uint2*>(out_bf16 + ooff) = *reinterpret_cast<const uint2*>(ob);
     }
+
+    __shared__ float sm[4][128];
+    *reinterpret_cast<float4*>(&sm[warp][col_local]) = make_float4(v[0], v[1], v[2], v[3]);
+    __syncthreads();
+    if (!active || warp != 0) return;
+
+    const float4 p1 = *reinterpret_cast<const float4*>(&sm[1][col_local]);
+    const float4 p2 = *reinterpret_cast<const float4*>(&sm[2][col_local]);
+    const float4 p3 = *reinterpret_cast<const float4*>(&sm[3][col_local]);
+    v[0] += p1.x + p2.x + p3.x;
+    v[1] += p1.y + p2.y + p3.y;
+    v[2] += p1.z + p2.z + p3.z;
+    v[3] += p1.w + p2.w + p3.w;
+
+    mgkv_fwht128_warp(v);
+
+    const bool is_v = (group_id >= n_groups);
+    const int n_blk = is_v ? (group_id - n_groups) : group_id;
+    const int col_global = (n_blk << 7) + col_local;
+    const half* svh = is_v ? v_svh : k_svh;
+    __nv_bfloat16* out_bf16 = is_v ? v_out : k_out;
+
+    const uint2 sr = *reinterpret_cast<const uint2*>(svh + col_global);
+    const float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sr.x));
+    const float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sr.y));
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v[0] * s01.x, v[1] * s01.y);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v[2] * s23.x, v[3] * s23.y);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&b01);
+    u.y = *reinterpret_cast<const uint32_t*>(&b23);
+    *reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(row) * N + col_global) = u;
 }
 
 extern "C" int launch_exl3_kv_pair_k4_2stage_had128(
@@ -498,7 +515,7 @@ extern "C" int launch_exl3_kv_pair_k4_2stage_had128(
         reinterpret_cast<const uint16_t*>(v_trellis),
         reinterpret_cast<float*>(c_tmp),
         M, K, N, split_k);
-    exl3_kv_pair_k4_reduce_had128<<<dim3(n_groups << 1, m_blks), 256, 0, st>>>(
+    exl3_kv_pair_k4_reduce_had128<<<dim3(n_groups << 1, M), 128, 0, st>>>(
         reinterpret_cast<const float*>(c_tmp),
         reinterpret_cast<const half*>(k_svh),
         reinterpret_cast<const half*>(v_svh),
@@ -600,16 +617,16 @@ __device__ __forceinline__ void exl3_kv_pair_hb_stage1_impl(
         mgkv_load_a_f16(a, sx0, sx1, x_base, eff_m, K, kt << 4, g, r);
 
         const uint32_t b_lo[2] = {
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 0>(sm_w, lane)),
-                         mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 1>(sm_w, lane))),
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 2>(sm_w, lane)),
-                         mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 3>(sm_w, lane))),
+            mgkv_mul1_pair_centered_h2(mgkv_read_state<HALF_BITS, 0>(sm_w, lane),
+                                       mgkv_read_state<HALF_BITS, 1>(sm_w, lane)),
+            mgkv_mul1_pair_centered_h2(mgkv_read_state<HALF_BITS, 2>(sm_w, lane),
+                                       mgkv_read_state<HALF_BITS, 3>(sm_w, lane)),
         };
         const uint32_t b_hi[2] = {
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 4>(sm_w, lane)),
-                         mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 5>(sm_w, lane))),
-            mgkv_pack_h2(mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 6>(sm_w, lane)),
-                         mgkv_mul1_bsum_centered_h(mgkv_read_state<HALF_BITS, 7>(sm_w, lane))),
+            mgkv_mul1_pair_centered_h2(mgkv_read_state<HALF_BITS, 4>(sm_w, lane),
+                                       mgkv_read_state<HALF_BITS, 5>(sm_w, lane)),
+            mgkv_mul1_pair_centered_h2(mgkv_read_state<HALF_BITS, 6>(sm_w, lane),
+                                       mgkv_read_state<HALF_BITS, 7>(sm_w, lane)),
         };
         mgkv_mma_m16n8k16_f16(d_lo, a, b_lo, d_lo);
         mgkv_mma_m16n8k16_f16(d_hi, a, b_hi, d_hi);
@@ -627,22 +644,24 @@ __device__ __forceinline__ void exl3_kv_pair_hb_stage1_impl(
     const float b1 = sx1 * kBiasCentered;
 
     const size_t total_groups = static_cast<size_t>(n_groups << 1);
-    const size_t grp_idx = static_cast<size_t>(m_blk) * total_groups + group_id;
-    float* slot_base = c_tmp + (grp_idx * split_k + sp) * (16 * 128);
     const int col_lo = (warp << 4) + (r << 1);
     const int col_hi = col_lo + 8;
 
     if (g < eff_m) {
-        slot_base[g * 128 + col_lo + 0] = d_lo[0] * kInv + b0;
-        slot_base[g * 128 + col_lo + 1] = d_lo[1] * kInv + b0;
-        slot_base[g * 128 + col_hi + 0] = d_hi[0] * kInv + b0;
-        slot_base[g * 128 + col_hi + 1] = d_hi[1] * kInv + b0;
+        const size_t row_grp = (static_cast<size_t>(m_base + g) * total_groups + group_id) * split_k + sp;
+        float* dst = c_tmp + row_grp * 128;
+        dst[col_lo + 0] = d_lo[0] * kInv + b0;
+        dst[col_lo + 1] = d_lo[1] * kInv + b0;
+        dst[col_hi + 0] = d_hi[0] * kInv + b0;
+        dst[col_hi + 1] = d_hi[1] * kInv + b0;
     }
     if (g + 8 < eff_m) {
-        slot_base[(g + 8) * 128 + col_lo + 0] = d_lo[2] * kInv + b1;
-        slot_base[(g + 8) * 128 + col_lo + 1] = d_lo[3] * kInv + b1;
-        slot_base[(g + 8) * 128 + col_hi + 0] = d_hi[2] * kInv + b1;
-        slot_base[(g + 8) * 128 + col_hi + 1] = d_hi[3] * kInv + b1;
+        const size_t row_grp = (static_cast<size_t>(m_base + g + 8) * total_groups + group_id) * split_k + sp;
+        float* dst = c_tmp + row_grp * 128;
+        dst[col_lo + 0] = d_lo[2] * kInv + b1;
+        dst[col_lo + 1] = d_lo[3] * kInv + b1;
+        dst[col_hi + 0] = d_hi[2] * kInv + b1;
+        dst[col_hi + 1] = d_hi[3] * kInv + b1;
     }
 }
 
@@ -715,7 +734,7 @@ extern "C" int launch_exl3_kv_pair_2stage_had128(
         case 12: exl3_kv_pair_k6_stage1<<<g1, 256, 0, st>>>(xk, xv, kt, vt, tmp, M, K, N, split_k); break;
         default: return 5;
     }
-    exl3_kv_pair_k4_reduce_had128<<<dim3(n_groups << 1, m_blks), 256, 0, st>>>(
+    exl3_kv_pair_k4_reduce_had128<<<dim3(n_groups << 1, M), 128, 0, st>>>(
         tmp,
         reinterpret_cast<const half*>(k_svh),
         reinterpret_cast<const half*>(v_svh),

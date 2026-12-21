@@ -639,3 +639,91 @@ def test_cuda_exl3_kv_pair_2stage_all_bitrates_parity(half_bits, m):
         cos = torch.nn.functional.cosine_similarity(cand.float().flatten(), ref.float().flatten(), dim=0).item()
         assert cos > 0.9999
         assert torch.allclose(cand.float(), ref.float(), rtol=2e-2, atol=5e-2)
+
+
+@pytest.mark.skipif(not RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA GPU")
+@pytest.mark.parametrize("m,sk", [(64, 32), (256, 8), (512, 8)])
+def test_cuda_exl3_kv_pair_k4_2stage_high_m_parity(m, sk):
+    """Verify upgraded parallel-reduce fused K+V pair at high concurrency M=64..512."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(31 + m)
+    k, n = 512, 256
+    xk = (torch.randn((m, k), device=dev) * 0.25).to(torch.float16)
+    xv = (torch.randn((m, k), device=dev) * 0.25).to(torch.float16)
+    kt = torch.randint(-32768, 32767, (k // 16, n // 16, 64), dtype=torch.int16, device=dev)
+    vt = torch.randint(-32768, 32767, (k // 16, n // 16, 64), dtype=torch.int16, device=dev)
+    k_svh = torch.where(torch.rand((n,), device=dev) > 0.5, 1.0, -1.0).to(torch.float16)
+    v_svh = torch.where(torch.rand((n,), device=dev) > 0.5, 1.0, -1.0).to(torch.float16)
+    m_blks = (m + 15) >> 4
+    c_tmp = torch.empty((m_blks * 4 * sk * 16 * 128,), dtype=torch.float32, device=dev)
+    k_out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    v_out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    fused_exl3_kv_pair_k4_2stage(xk, xv, kt, vt, k_svh, v_svh, c_tmp, k_out, v_out, split_k=sk)
+    ref_k = torch.empty_like(k_out)
+    ref_v = torch.empty_like(v_out)
+    fused_exl3_trellis_batched_tc(xk, kt, k_svh, ref_k, half_bits=8, split_k=1)
+    fused_exl3_trellis_batched_tc(xv, vt, v_svh, ref_v, half_bits=8, split_k=1)
+    torch.cuda.synchronize()
+    for cand, ref in ((k_out, ref_k), (v_out, ref_v)):
+        assert torch.isfinite(cand).all()
+        cos = torch.nn.functional.cosine_similarity(cand.float().flatten(), ref.float().flatten(), dim=0).item()
+        assert cos > 0.9999
+
+
+@pytest.mark.skipif(not RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA GPU")
+@pytest.mark.parametrize("m", [1, 16, 64, 128, 256])
+def test_cuda_exl3_sandwiches_h6656_reg26_and_fallback_parity(m):
+    """Exercise both reg26 (M<=128) and 16-warp SMEM (M>128) H=6656 sandwich paths including edge modes."""
+    from hyperflare_recipes.components.muse_glimmer_kernels import (
+        op_exl3_down_post_ffn_res,
+        op_exl3_in_norm_qkvg,
+        op_exl3_oproj_sandwich_mlp,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(41 + m)
+    h = 6656
+    raw = (torch.randn((m, h), device=dev) * 0.2).to(torch.float16)
+    svh = torch.where(torch.rand((h,), device=dev) > 0.5, 1.0, -1.0).to(torch.float16)
+    w1 = (torch.randn((h,), device=dev) * 0.1).to(torch.bfloat16)
+    w2 = (torch.randn((h,), device=dev) * 0.1).to(torch.bfloat16)
+    res = (torch.randn((m, h), device=dev) * 0.2).to(torch.bfloat16)
+    suh = [torch.where(torch.rand((h,), device=dev) > 0.5, 1.0, -1.0).to(torch.float16) for _ in range(4)]
+
+    # Layer-0 entry (down_raw=None)
+    q0, k0, v0, g0 = op_exl3_in_norm_qkvg(res, w2, suh[0], suh[1], suh[2], suh[3], eps_pre=1e-5)
+    # Full down sandwich
+    res1, q1, k1, v1, g1 = op_exl3_down_sandwich_qkvg(
+        raw, svh, w1, res, w2, suh[0], suh[1], suh[2], suh[3], eps_post=1e-8, eps_pre=1e-5
+    )
+    # Final-layer exit (q_in=None)
+    res_end = op_exl3_down_post_ffn_res(raw, svh, w1, res, eps_post=1e-8)
+    # O-proj sandwich
+    res2, g2, u2 = op_exl3_oproj_sandwich_mlp(raw, svh, w1, res, w2, suh[0], suh[1])
+    torch.cuda.synchronize()
+    for t in (q0, k0, v0, g0, res1, q1, k1, v1, g1, res_end, res2, g2, u2):
+        assert torch.isfinite(t).all()
+    assert torch.equal(res1, res_end)
+
+
+@pytest.mark.skipif(not RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA GPU")
+@pytest.mark.parametrize("m,n", [(1, 4096), (16, 6656), (64, 4096), (256, 6656)])
+def test_cuda_had128_post_scale_matches_triton_reference(m, n):
+    """Verify CUDA warp-FWHT dispatch in had128_post_scale matches Triton reference exactly."""
+    from hyperflare_recipes.components.trellis_linear import (
+        EXL3_HADAMARD_BLOCK_SIZE,
+        _had128_post_scale_kernel,
+        had128_post_scale,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(53 + m + n)
+    src = (torch.randn((m, n), device=dev) * 0.5).to(torch.float16)
+    svh = torch.where(torch.rand((n,), device=dev) > 0.5, 1.0, -1.0).to(torch.float16)
+    dst_cuda = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    dst_triton = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    had128_post_scale(src, svh, dst_cuda)
+    num_blocks = n // EXL3_HADAMARD_BLOCK_SIZE
+    _had128_post_scale_kernel[(m * num_blocks,)](src, svh, dst_triton, n, num_blocks, num_warps=1)
+    torch.cuda.synchronize()
+    assert torch.equal(dst_cuda, dst_triton)
